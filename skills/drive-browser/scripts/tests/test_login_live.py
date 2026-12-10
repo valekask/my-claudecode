@@ -81,6 +81,15 @@ class LiveLoginTest(unittest.TestCase):
         self.assertTrue(out2.startswith("REUSED"), out2)
         self.assert_no_leak(out1, out2)
 
+    def test_successful_logins_do_not_use_up_the_attempt_limit(self):
+        outs = []
+        with self.env("r-fresh"):
+            for _ in range(3):  # a caller that reaps its session logs in fresh every time
+                rc, out = call(self.session(), "--server", "fake", "--actor", "admin")
+                outs.append(out)
+                self.assertEqual(rc, 0, out)
+        self.assertTrue(all(o.startswith("LOGGED_IN") for o in outs), outs)
+
     def test_wrong_password_is_refused_then_attempt_limit(self):
         s = self.session()
         with self.env("r-wrong"):

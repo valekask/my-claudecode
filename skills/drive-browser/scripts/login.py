@@ -19,8 +19,10 @@ then Enter. Project selectors override it. The values go to the browser through 
 0600 file read by `playwright-cli run-code --filename` — never argv, env of the agent, or stdout,
 because `playwright-cli fill` echoes its value and writes it into `.playwright-cli/` snapshots.
 
-Max 2 form submits per account per run (`--run`, default: today). `--reset-attempts` clears the
-count — only after a person fixed the credentials.
+Max 2 form submits per account per run (`--run`, default: today) without a success in between: a
+LOGGED_IN resets the count, so the limit stops repeated wrong-password submits (account lockout) and
+never blocks routine logins. `--reset-attempts` clears the count — only after a person fixed the
+credentials.
 
 Prints one line `<STATUS>  session=… server=… actor=… host=… <detail>`, plus `fix: …` on a stop.
   REUSED | LOGGED_IN                            exit 0
@@ -480,6 +482,7 @@ def run(args):
         st = login.settle()
         kind = login.classify(st)
     if kind == "in":
+        count_attempt(state, run_id, p["account"], reset=True)
         return "LOGGED_IN", p, st, f"(attempt {n}/{MAX_ATTEMPTS})"
     if kind == "form":
         err = r.get("error") or "the password field is still shown"

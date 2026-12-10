@@ -181,8 +181,9 @@ scripts/login.py <session> --server <server|url> --actor <actor> [--route /path]
 | `UNREACHABLE` | 1 | stop: the browser could not open the start URL |
 | `NO_*` / `BAD_CONFIG` | 2 | stop: context missing (no browser was opened) |
 
-- **Max 2 form submits per account per run** (`--run`; default: today). The third call
-  stops with `LOGIN_FAILED` (attempt limit). Do not retry in a loop. Use
+- **Max 2 form submits per account per run** (`--run`; default: today) without a success in
+  between — a `LOGGED_IN` resets the count. The third call stops with `LOGIN_FAILED` (attempt
+  limit). Do not retry in a loop. Use
   `--reset-attempts` **only** after the person says they fixed the credentials.
 - **`login = "manual"`** (for example Game Warden): `login.py` opens a **headed** window and
   waits (default 300 s, `--manual-wait`) for the person to log in; later calls reuse the
