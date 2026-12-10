@@ -20,8 +20,10 @@ this step any more than by the reviewer.
 `review-evidence <task>-<slug>` — the task folder `.claude/temp/<task>-<slug>/`. Read:
 
 - `<task>-<slug>-review.md` — every item whose `**Status:**` is `open`. Use its numbers.
-- `<task>-<slug>-smoke-result.json`, if present and newer than `review.md`'s last update — every
-  scenario that is not `pass` becomes an item (`V-<scenario id>`).
+- `<task>-<slug>-smoke-result.json` (`smoke-test-runner`, format 1), if present and newer than
+  `review.md`'s last update — every scenario that is not `pass` becomes an item (`V-<scenario id>`).
+  Start from its `failure` object (step, selector, url, console, failed requests), its `actual`
+  and its evidence files; the steps are in the scenario file the result names (`scenarios_file`).
 - `<task>-<slug>-final-check.md`, if present with `verdict: fail` — each problem line becomes an item
   (`F-<n>`).
 - `<task>-<slug>-spec.md` — the acceptance criteria, to name which ones an item touches.
@@ -42,7 +44,8 @@ orchestrator decides from file freshness, so a stray edit here re-triggers revie
      it as the regression test.
    - **Browser check** — only when the finding is about what the user sees or does, and only when the
      app is already served (the caller owns the serve; never start one). Drive it with `drive-browser`
-     using the project's `.test-browser/` config; save screenshots and console lines to
+     (its preflight and `login.py`, on the server + actor the smoke result or the caller names, using
+     the project's `.test-browser/` config); never read credentials. Save screenshots and console lines to
      `.claude/temp/<task>-<slug>/assets/evidence/`. Not served → `could not check: app not served`.
    - Neither possible → `could not check` with the reason.
 3. **Collect context:** the ACs it touches (by id), and any ADR guard on the code involved

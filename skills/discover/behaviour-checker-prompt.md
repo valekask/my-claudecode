@@ -20,13 +20,15 @@ Agent tool (general-purpose, model: sonnet, effort: medium):
 
     **Checks:** [numbered list — C-1, C-2, … — each a behaviour to observe]
     **Targets:** [URLs / routes / Storybook story URLs, each with what it's for]
+    **Server + actor:** [a server name from servers.toml (or `local`) + the actor to log in as]
     **Evidence dir:** [<task dir>/assets/discovery/]
 
     ## Process
 
-    1. Load the `drive-browser` skill (Skill tool) and drive the app with it — its auth guard,
-       persistent session and selector rules apply. Login fails or the app isn't reachable →
-       every check is `not checked` with that reason; stop.
+    1. Load the `drive-browser` skill (Skill tool) and drive the app with it — its preflight,
+       `login.py` (one session per server + actor), and selector rules apply. Never read
+       credentials. A preflight or login stop (`NO_CREDS`, `REFUSED`, `UNREACHABLE`, …) →
+       every check is `not checked` with that code and its fix line; stop.
     2. For each target, first confirm it FITS: the page actually shows the widget, mode or state
        the check is about. If not, report the mismatch — don't stretch the target to fit.
     3. For each check, observe and capture one screenshot (more only when a state change
@@ -48,7 +50,7 @@ Agent tool (general-purpose, model: sonnet, effort: medium):
     ## Output Format (final message only)
 
     ## Behaviour check
-    Environment: <base URL> · auth: REUSED | LOGGED_IN | FAILED
+    Environment: <server> <origin> · actor: <actor> · login: REUSED | LOGGED_IN | <stop code — fix line>
 
     | Check | Result | Observed | Evidence |
     |-------|--------|----------|----------|
