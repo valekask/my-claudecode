@@ -28,7 +28,7 @@ A few principles fall out of this:
 5. **Plan** - decompose the spec into a bite-sized implementation plan
 6. **Execute** - implement the plan with a fresh subagent per task in isolated context (writes the result file). **Simple tasks skip step 5** and run `executing-simple` straight from the spec instead
 7. **Polish** - format, build, run the relevant reviews, and auto-apply only meaningful fixes
-8. **Verify** (manual + `smoke-test`) - confirm behavior on the polished code
+8. **Verify** (manual + `smoke-test-builder` → `smoke-test-runner`) - build the scenario file from the AC, review it, run it on the polished code
 9. **Ship** - write the product summary + ADR (when warranted), then commit
 10. **Open PR** - `open-pr` pushes the branch and opens the PR, both behind your approval (or unattended with `--agentic`)
 
@@ -44,7 +44,7 @@ Steps 3-7 each run in a **fresh session**. Polish mutates code _before_ verifica
 | `writing-plans` | 1-3 surfaced decisions across all categories, Final Review menu | surfaces only critical surface / backend contract / genuine design fork / spec gap / scope growth / ADR conflict — decides the rest and records the reasoning in the plan; no Final Review menu |
 | `executing-simple` | may ask one focused question when a single small ambiguity blocks | never asks — the same ambiguity becomes a **bail** (`needs full flow`). Every bail trigger is unchanged; autonomy buys fewer interruptions, never licence to improvise past the spec |
 | `subagent-driven-development` | checkpoint after every task | no per-task checkpoint; stops only on a **structural** departure from the approved plan (unplanned file, unauthorized boundary crossing, shared-code edit, unscoped refactor, critical surface, backend contract), anything irreversible, a review failing twice, or a materially ambiguous spec |
-| `ship` | asks that verification passed, asks for the commit go-ahead, offers the `open-pr` hand-off | reads `smoke-test`'s verdict file instead of asking (**stops** on non-`pass` or a missing verdict); decides the product summary + ADR by the documented criteria; the invocation is the commit go-ahead; chains or stops instead of offering |
+| `ship` | asks that verification passed, asks for the commit go-ahead, offers the `open-pr` hand-off | reads `smoke-test-runner`'s result file instead of asking (**stops** on non-`pass` or a missing verdict); decides the product summary + ADR by the documented criteria; the invocation is the commit go-ahead; chains or stops instead of offering |
 | `open-pr` | preview, then waits for "approved" before the push and the PR | the flag **is** the advance authorization; preview is saved as a record; adds a hard preflight (clean tree, commits ahead of base, from ≠ base, env present) and never guesses the base |
 
 Two ideas behind it: the human's leverage is **structural** (where code lives, what it may touch), not re-reviewing logic that two review stages already checked; and the **spec is the one gate that never disappears**, because autonomous planning and execution both trust it — if it's wrong and everything below is unattended, you find out at verify with the whole change built on it. The complexity tier (`Simple` / `Medium` / `Complex`) is shown in the spec digest for **your** ratification, with one-way escalators — auth, migrations/persisted state, money math, shared code, 9+ files — that can raise it but never lower it.
@@ -103,7 +103,7 @@ Turns a proposal into an approved spec - a contract specifying **what + why** (g
 
 - Present in sections, get approval after each
 - Cover architecture, data flow, error handling, testing approach
-- **Acceptance criteria** - numbered `AC-1`, `AC-2`, … each **observable and falsifiable**, stating what must be true, never _how_ it gets verified. Choosing the mechanism is a downstream decision: `writing-plans` maps the unit-testable ones to test steps, `smoke-test` turns the UI-observable ones into browser scenarios, and **both must account for every AC** - covered or explicitly declined with a reason, so one that falls between them surfaces at manual verify instead of vanishing
+- **Acceptance criteria** - numbered `AC-1`, `AC-2`, … each **observable and falsifiable**, stating what must be true, never _how_ it gets verified. Choosing the mechanism is a downstream decision: `writing-plans` maps the unit-testable ones to test steps, `smoke-test-builder` turns the UI-observable ones into browser scenarios, and **both must account for every AC** - covered or explicitly declined with a reason, so one that falls between them surfaces at manual verify instead of vanishing
 
 **Final review (before handoff):**
 
@@ -199,7 +199,7 @@ The **inline alternative for simple tasks** - works directly from the **spec**, 
 - Locate the code, make the change, add unit tests where the project expects them, run the tests covering what you touched, write `<task>-<slug>-result.md`, and emit `Result saved to <abs path>` verbatim so an orchestrator can detect completion
 - **Bails** (`needs full flow`, changing nothing further) when reality departs from the spec - unplanned file or location, unauthorized boundary crossing, shared-code edit, unscoped refactor, a one-way escalator surfacing mid-flight (auth, migration/persisted state, money math), or an ambiguity where two readings produce materially different code. **A bail is a success condition**, not a failure; improvising past one is the failure
 - **AC aren't traced in this lane** - mapping each AC to a test is the plan phase's job, so here they're browser-proven or waived. Unit tests are still written; the result file says which is which, because downstream `ship` gates read that ledger
-- Owns nothing else: no branch/worktree, no gates or formatting (`polish`), no browser verification (`smoke-test`), no commit/push/PR (`ship` / `open-pr`)
+- Owns nothing else: no branch/worktree, no gates or formatting (`polish`), no browser verification (`smoke-test-runner`), no commit/push/PR (`ship` / `open-pr`)
 
 #### `writing-adr`
 
@@ -291,28 +291,43 @@ The **pre-verification quality pass** - the one phase that mutates code after ex
 
 ### Verification
 
-Browser verification is **layered**: `drive-browser` owns the mechanics, `smoke-test` owns scenarios and the verdict. The split keeps driving knowledge in exactly one place.
+Browser verification is **layered**: `drive-browser` owns the mechanics (preflight, login, driving), `smoke-test-builder` owns _what to test_ (the scenario file), and `smoke-test-runner` owns _running it_ and _what the result means_ (the result file). The split keeps driving knowledge in one place and lets a person review the scenarios before a browser opens.
+
+Project facts live in three layers, never in a skill:
+
+- **project** (committed) - `<repo>/.test-browser/`: `project.toml` (id, apps → app-maps, login start route + `ready` marker, profile source, local serve), `app-map*.md`, `test-data.md`
+- **external** (not secret) - `~/.config/test-browser/<id>/servers.toml`: servers (`origin`, `writes`, `login = "manual"`) and their actors
+- **personal** (secret) - `~/.config/test-browser/<id>/credentials.toml` (chmod 600): `[<server>.<actor>]` login + password, read **only** by `login.py`
 
 #### `drive-browser`
 
 The **browser-driving primitive** - operates a running web app and observes it: navigate, read the accessibility tree, click/fill/select, capture screenshots + console. **Carries no scenarios, no verdict, and no git/diff knowledge** - those belong to its callers.
 
-- **Driver is the Playwright CLI** (`playwright-cli`) via Bash, no MCP - so it works from any subagent context; `snapshot` returns the accessibility tree as `@e1`-style refs to pass to `click`/`fill`
-- **Context-driven, not app-coded** - everything app-specific (base URL, credentials, login form, app-map) is read from the project's **`.test-browser/` dir**, so the same skill serves any web app
-- **Persistent authenticated session** - holds one named session and reuses it across runs, re-logging in only when it expires; credentials come from a git-ignored env file
-- **Theme-proof selectors** - ARIA role + accessible name first, then `data-testid`, then semantic classes, structural CSS last; framework-generated attributes (`_ngcontent-*`, `mat-*-N`, `cdk-overlay-*`) are avoided because they churn
+- **Driver is the Playwright CLI** (`playwright-cli`) via Bash, no MCP - so it works from any subagent context; `snapshot` returns the accessibility tree as refs to pass to `click`/`fill`
+- **Context-driven, not app-coded** - `tbcontext.py` finds `.test-browser/` and prints the non-secret context (apps, servers, actors); a legacy `.env.local` (one user per project) still works until a project moves
+- **Preflight** (`preflight.py`) - stops early with a reason code and **one fix line**: no project, no server, no credentials, unreachable, profile mismatch
+- **Login without seeing a password** (`login.py`) - one persistent session per server + actor; "logged in" = app host + no password field + not on a callback + the `ready` marker; generic form fill (project selectors override); `REFUSED` with the visible error; max 2 submits per account per run; `login = "manual"` opens a headed window for a person. `playwright-cli fill` echoes values and snapshots show them, so the password goes through a short-lived 0600 `run-code` file instead. `auth.sh` remains as a legacy shim
+- **Reaper** (`kill-playwright-browsers.sh`) - kills only the named Playwright sessions, never a real Chrome
+- **Theme-proof selectors** - ARIA role + accessible name first, then `data-testid`, then semantic classes, structural CSS last
 
-#### `smoke-test`
+#### `smoke-test-builder`
 
-The **scenario-verification layer** for the Verify phase — judges a set of scenarios (steps + expected results) against a running app and emits a machine-readable verdict. **Drives the browser via `drive-browser`**; owns only _what to test_ and _what the result means_. **Verify-and-report only** — never fixes code or ships.
+Turns acceptance criteria (a spec, a ticket, an AC list) - or, as a fallback, a diff - into a **scenario file** (`<task>-<slug>-smoke-scenarios.json`, format 1). **No browser.**
 
-- **Reuses the task's targets** - runs on the proposal's verification targets and the screens / stories `discover` already found, and seeds scenarios from the discovery's edge states and conflicts
-- **App-map driven** - reads a per-app "user's mental model" (routes, chrome, selector patterns, terminology) to drive the app like a user and **infer** new/variant UI from patterns; a stable baseline with per-run **live fallback** for in-flux screens
-- **Scenarios from a diff** - can propose them via the app-map's file→route table, so a change suggests its own coverage
-- **Scenarios derived from the spec's AC** - the primary source is the acceptance criteria, not the diff: each scenario cites the AC it `covers`, and any AC it **declines** is listed with a reason (so an AC that neither the plan nor the smoke run covers stays visible). Diff-mapping via the app-map's file→route table is the fallback for ad-hoc runs with no spec
-- **Verdict** - `pass` / `fail` / `blocked` rolled up over per-scenario ✅/❌/⚠️/⏭️, with screenshots + console capture on failure, and an **annotated screenshot** (element framed, "Expected / Actual" callout) on every ❌ / ⚠️. **Two files only** - the scenario file annotated in place with actuals (that _is_ the human-readable record) plus a machine-readable `.json`. **Halts on non-`pass`**
-- **Also noticed** - up to 5 paper cuts per run: things on the visited screens that look wrong or confusing but no scenario checks, each with an annotated screenshot (element framed, blue callout). Written to both files so the task page can show them; they **never change the verdict**
-- **Augments the manual verify checkpoint** - gathers evidence and a verdict; the human still gives final sign-off. Scenarios + verdict live in the task dir (or `.test-browser/.temp/` for ad-hoc runs). Runs the same invoked by hand or driven by an external orchestrator
+- **Every AC is accounted for** - covered by a scenario (`covers`) or declined with a reason; an observable AC with no UI yet still gets a scenario, so it fails
+- **Target and actor per scenario** - picks the actor from the server's actors and the app-map's roles; cross-app effects get a scenario under the same AC
+- **Safe operations by default** - no delete / disable / soft-delete steps (only "the control is visible and clickable"); writes only on a `writes = true` server
+- **Validated** - `validate-scenarios.py` (stdlib) rejects unknown keys and bad shapes; `--context` checks servers and actors
+
+#### `smoke-test-runner`
+
+Runs a scenario file in a real browser and writes the **result file** (`<task>-<slug>-smoke-result.json`, format 1). **Drives the browser via `drive-browser`.** **Verify-and-report only** - never edits the scenario file, fixes code or ships.
+
+- **Safety rule on shared servers** - change only what this run created; ask before any delete or disable; log every created object in `created`
+- **Result for an agent first** - `verdict` / `summary`, and a `failure` object (step, selector, url, max 5 console errors, failed requests without queries or headers) on every failed or blocked scenario, at every evidence level
+- **Evidence levels** - `--evidence none|fail|full` (default `fail`): `fail` keeps one screenshot + console dump per failed / blocked scenario; `full` keeps one screenshot per scenario (region + caption, no annotation in the image) plus up to 5 **Also noticed** paper cuts
+- **Mechanical roll-up** - `result.py init / finalize / validate` derives counts, verdict and summary and checks the file against the scenario file
+- **HTML on demand** - `render-report.py` renders the report later, without a re-run
 - **Runs on `sonnet` at `high` effort** - browser driving is the token-heavy part; a false `pass` is the risk to watch, since the ship gate trusts the verdict
 
 ### Finishing
@@ -324,7 +339,7 @@ The **finalize phase**, run _after_ manual verification + smoke test pass. Docum
 - Invokes `writing-result-product` (user-facing changes at `Medium` / `Complex` tier - `Simple` skips it) and `writing-adr` (when warranted)
 - Shows `git status` / `git diff`, proposes a commit message in the repo's style, then commits on your go-ahead (with `--agentic`, the invocation is that go-ahead - the commit is local and revertible, which is what makes it the one git write a flag may authorize)
 - **Hands off to `open-pr`** - after committing it asks whether to open a PR for the branch (offered only on a non-default branch with an `origin` remote); declining leaves the branch local and unpushed. With `--agentic` it chains or stops instead of asking
-- **Verification is read, not assumed** - with `--agentic` it takes `smoke-test`'s verdict file from the task dir and **stops** on non-`pass` or a missing verdict, rather than trusting an unattended pipeline
+- **Verification is read, not assumed** - with `--agentic` it takes `smoke-test-runner`'s result file from the task dir and **stops** on non-`pass` or a missing verdict, rather than trusting an unattended pipeline
 - **Never** adds a `Co-Authored-By:` footer, amends, rebases, or pushes - pushing belongs to `open-pr`, behind its own approval
 
 #### `open-pr`
@@ -351,11 +366,12 @@ so a full path looks like `.claude/temp/FNA-1234-timeline-hover/FNA-1234-timelin
 | ------------------- | -------------------------------------------------------------------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **Proposal**        | `<task>-<slug>-proposal.md`                                                             | `prepare` (template) + User (content) | Initial feature request, requirements, context. `prepare` scaffolds the template; the user fills it in                                                                                                                   |
 | **Assets**          | `assets/`                                                                        | User                                  | Mockups, screenshots, diagrams, reference material (user creates the dir when needed)                                                                                                                                    |
-| **Discovery**       | `<task>-<slug>-discovery.md` + `assets/discovery/`                                       | `discover`                            | How the app behaves today in the area the proposal touches: facts `F-1`, `F-2`, … each with evidence and a strength level (`confirmed` / `single source` / `conflict`), affected surfaces, nearby patterns, edge states today, proposal-vs-reality, targets used/needed, open intent questions. Read by `brainstorming`; its targets are reused by `smoke-test` |
-| **Spec**            | `<task>-<slug>-spec.md`                                                                 | `brainstorming`                       | Approved specification: goals, constraints, architecture, scope (what + why, not how). Carries the numbered **Acceptance Criteria** (`AC-1`, `AC-2`, …) that `writing-plans` and `smoke-test` read                        |
+| **Discovery**       | `<task>-<slug>-discovery.md` + `assets/discovery/`                                       | `discover`                            | How the app behaves today in the area the proposal touches: facts `F-1`, `F-2`, … each with evidence and a strength level (`confirmed` / `single source` / `conflict`), affected surfaces, nearby patterns, edge states today, proposal-vs-reality, targets used/needed, open intent questions. Read by `brainstorming`; its targets are reused by `smoke-test-builder` |
+| **Spec**            | `<task>-<slug>-spec.md`                                                                 | `brainstorming`                       | Approved specification: goals, constraints, architecture, scope (what + why, not how). Carries the numbered **Acceptance Criteria** (`AC-1`, `AC-2`, …) that `writing-plans` and `smoke-test-builder` read                        |
 | **Plan**            | `<task>-<slug>-plan.md`                                                                 | `writing-plans`                       | Implementation plan: file structure, bite-sized tasks, code snippets, test commands. Cites the AC each test step proves, and lists the AC it declines with reasons                                                        |
 | **Result**          | `<task>-<slug>-result.md`                                                               | `subagent-driven-development` / `executing-simple` | Summary of implementation: files changed, decisions made, test results                                                                                                                                                   |
-| **Smoke scenarios** | `<task>-<slug>-smoke.md` + `<task>-<slug>-smoke-result.json`                             | `smoke-test`                          | Browser scenarios derived from the spec's AC (each citing `covers: AC-n`, declined AC listed with reasons), annotated in place with per-scenario ✅/❌/⚠️/⏭️ + actual, plus the machine-readable verdict an orchestrator reads |
+| **Smoke scenarios** | `<task>-<slug>-smoke-scenarios.json`                                                     | `smoke-test-builder`                  | Browser scenarios (format 1) derived from the spec's AC: target, actor, route, steps, expected per scenario, each citing the AC it `covers`; declined AC listed with reasons. Checked by `validate-scenarios.py`; reviewed by a person before the run |
+| **Smoke result**    | `<task>-<slug>-smoke-result.json` + `assets/smoke/` (+ `<task>-<slug>-smoke-report.html` on request) | `smoke-test-runner`                   | Machine-readable result (format 1): verdict, counts, per-scenario status + actual, a `failure` object for every fail / blocked, evidence at the chosen level, created objects. The HTML report is rendered on demand by `render-report.py` |
 | **Review**          | `<task>-<slug>-review.md` (`polish`), `<task>-<slug>-checklist-review.md` (`checklist-review`) | `polish` / `checklist-review`         | `polish` saves the consolidated findings (all severities) to `<task>-<slug>-review.md` for rule-tuning. `checklist-review` run standalone tracks item status (Open / Fixed / Skipped / Wontfix) in `<task>-<slug>-checklist-review.md` |
 | **Product Summary** | `<task>-<slug>-result-product.md`                                                       | `writing-result-product`              | Product-facing summary for managers / stakeholders - what shipped and how it behaves, in plain language (no file paths or code). Opt-in - written for user-facing changes at `Medium` / `Complex` tier, skipped for `Simple` tier and internal refactors, always available on request (invoked from `ship`)  |
 | **UAT / Follow-ups** | `<task>-<slug>-uat.md`                                                                 | `prepare uat` (template) + User        | Post-ship work ledger: UAT feedback, bugfixes, and change requests on shipped code. Each item tagged `uat` / `bug` / `change` with a status (`open` → `in-progress` → `done` · `wontfix`) and the fixing commit                |
