@@ -1,0 +1,138 @@
+"""login.py with a real playwright-cli against the local fake app (skipped when playwright-cli is absent).
+
+Covers: same-host login form (REUSED must not be reported on the sign-in page), IdP on another host with a
+callback, REFUSED with the visible error, the attempt limit, the ready marker, and that the password never
+reaches stdout or `.playwright-cli/` files.
+"""
+
+import io
+import json
+import os
+import shutil
+import subprocess
+import unittest
+import uuid
+from contextlib import redirect_stdout
+from pathlib import Path
+
+from fakeapp import FakeApp
+from helpers import DUMMY_PASSWORD, EnvPatch, make_project, tmpdir
+
+import login
+
+HAVE_PC = shutil.which("playwright-cli") is not None
+
+
+def call(*argv):
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = login.main(list(argv))
+    return rc, buf.getvalue()
+
+
+@unittest.skipUnless(HAVE_PC and os.environ.get("TB_SKIP_LIVE") != "1", "playwright-cli not installed")
+class LiveLoginTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = FakeApp(user="agent", password=DUMMY_PASSWORD).__enter__()
+        cls.d = tmpdir()
+        port = cls.app.port
+        servers = (f'[fake]\norigin = "http://localhost:{port}"\n'
+                   f'[idp]\norigin = "http://localhost:{port}"\n')
+        creds = (f'[fake.admin]\nlogin = "agent"\npassword = "{DUMMY_PASSWORD}"\n'
+                 f'[fake.wrong]\nlogin = "agent"\npassword = "not-the-password"\n')
+        cls.proj, cls.cfg = make_project(cls.d.name, 'id = "demo"\n[login]\nstart = "/app"\n'
+                                                     'ready = \'role=button[name="User menu"]\'\n', servers, creds)
+        cls.sessions = []
+        cls.cwd = os.getcwd()
+        os.chdir(cls.proj)  # any .playwright-cli/ files land in the throw-away project
+
+    @classmethod
+    def tearDownClass(cls):
+        for s in cls.sessions:
+            subprocess.run(["playwright-cli", f"-s={s}", "close"], capture_output=True, timeout=60)
+        os.chdir(cls.cwd)
+        cls.app.__exit__()
+        cls.d.cleanup()
+
+    def session(self):
+        s = "tbtest-" + uuid.uuid4().hex[:8]
+        self.sessions.append(s)
+        return s
+
+    def env(self, run):
+        return EnvPatch(TEST_BROWSER_CONFIG_HOME=self.cfg, TEST_BROWSER_STATE_DIR=Path(self.d.name) / "state",
+                        TEST_BROWSER_RUN=run, TEST_BROWSER_USERNAME=None, TEST_BROWSER_PASSWORD=None)
+
+    def assert_no_leak(self, *outputs):
+        for o in outputs:
+            self.assertNotIn(DUMMY_PASSWORD, o)
+        for f in Path(self.proj).rglob("*"):
+            if f.is_file() and f.suffix in (".yml", ".log", ".json", ".md"):
+                self.assertNotIn(DUMMY_PASSWORD, f.read_text(errors="ignore"), f"leak in {f}")
+
+    def test_same_host_form_login_then_reuse(self):
+        s = self.session()
+        with self.env("r-same"):
+            rc1, out1 = call(s, "--server", "fake", "--actor", "admin")
+            rc2, out2 = call(s, "--server", "fake", "--actor", "admin")
+        self.assertEqual(rc1, 0, out1)
+        self.assertTrue(out1.startswith("LOGGED_IN"), out1)
+        self.assertTrue(out2.startswith("REUSED"), out2)
+        self.assert_no_leak(out1, out2)
+
+    def test_wrong_password_is_refused_then_attempt_limit(self):
+        s = self.session()
+        with self.env("r-wrong"):
+            rc1, out1 = call(s, "--server", "fake", "--actor", "wrong")
+            rc2, out2 = call(s, "--server", "fake", "--actor", "wrong")
+            rc3, out3 = call(s, "--server", "fake", "--actor", "wrong", "--json")
+        self.assertEqual(rc1, 1)
+        self.assertTrue(out1.startswith("REFUSED"), out1)
+        self.assertIn("Invalid username or password", out1)
+        self.assertIn("fix: check [fake.wrong]", out1)
+        self.assertTrue(out2.startswith("REFUSED"), out2)
+        rec = json.loads(out3)
+        self.assertEqual(rec["status"], "LOGIN_FAILED")
+        self.assertIn("attempt limit", rec["message"])
+        self.assertIn("--reset-attempts", rec["fix"])
+        # the snapshot after a refusal must not show the value either
+        snap = subprocess.run(["playwright-cli", f"-s={s}", "snapshot"], capture_output=True, text=True, timeout=60)
+        self.assert_no_leak(out1, out2, out3, snap.stdout)
+
+    def test_idp_on_other_host_with_callback(self):
+        s = self.session()
+        with self.env("r-idp"):
+            rc, out = call(s, "--server", "idp", "--actor", "admin", "--route", "/idp-app")
+        self.assertEqual(rc, 2, out)  # no [idp.admin] → it must not even reach the browser
+        self.assertIn("NO_CREDS", out)
+        (self.cfg / "demo" / "credentials.toml").write_text(
+            (self.cfg / "demo" / "credentials.toml").read_text()
+            + f'[idp.admin]\nlogin = "agent"\npassword = "{DUMMY_PASSWORD}"\n')
+        with self.env("r-idp"):
+            rc, out = call(s, "--server", "idp", "--actor", "admin", "--route", "/idp-app")
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(out.startswith("LOGGED_IN"), out)
+        self.assert_no_leak(out)
+
+    def test_legacy_shim_contract(self):
+        s = self.session()
+        env = dict(os.environ, TEST_BROWSER_CONFIG_HOME=str(self.cfg),
+                   TEST_BROWSER_STATE_DIR=str(Path(self.d.name) / "state"), TEST_BROWSER_RUN="r-shim",
+                   TEST_BROWSER_USERNAME="agent", TEST_BROWSER_PASSWORD=DUMMY_PASSWORD)
+        shim = Path(login.__file__).with_name("auth.sh")
+        r = subprocess.run(["bash", str(shim), s, f"http://localhost:{self.app.port}/app"],
+                           capture_output=True, text=True, env=env, timeout=180, cwd=self.proj)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(r.stdout.startswith("LOGGED_IN"), r.stdout)
+        env["TEST_BROWSER_PASSWORD"] = "nope"
+        s2 = self.session()
+        r = subprocess.run(["bash", str(shim), s2, f"http://localhost:{self.app.port}/app"],
+                           capture_output=True, text=True, env=env, timeout=180, cwd=self.proj)
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(r.stdout.startswith("FAILED  REFUSED"), r.stdout)
+        self.assert_no_leak(r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

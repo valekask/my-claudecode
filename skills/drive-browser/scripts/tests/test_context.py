@@ -1,0 +1,134 @@
+import io
+import json
+import unittest
+from contextlib import redirect_stdout
+
+from helpers import EnvPatch, make_project, tmpdir
+
+import tbcontext as tbc
+
+PROJECT = """
+    id = "demo"
+    [apps.platform]
+    map = "app-map.md"
+    match = "/"
+    [apps.dashboard]
+    map = "app-map-dashboard.md"
+    match = "/ca2/"
+    [login]
+    start = "/workspaces"
+    ready = 'role=button[name="User menu"]'
+    [local]
+    serve = "npx nx serve demo --port {port}"
+"""
+SERVERS = """
+    [dev1]
+    origin = "https://dev1.example.test"
+    writes = true
+    [dev1.actors]
+    admin = "platform admin"
+    [dev3]
+    origin = "https://dev3.example.test/"
+    login = "manual"
+"""
+
+
+class ContextTest(unittest.TestCase):
+    def test_project_mode_reads_project_and_servers(self):
+        with tmpdir() as d:
+            proj, cfg = make_project(d, PROJECT, SERVERS, extra={"app-map-dashboard.md": "# d\n"})
+            with EnvPatch(TEST_BROWSER_CONFIG_HOME=cfg):
+                ctx = tbc.context(proj, target="dev1",
+                                  url="https://dev1.example.test/ca2/#/o/w/d")
+        self.assertEqual(ctx["mode"], "project")
+        self.assertEqual(ctx["id"], "demo")
+        self.assertEqual(ctx["target"]["name"], "dev1")
+        self.assertTrue(ctx["target"]["writes"])
+        self.assertEqual(ctx["target"]["actors"], {"admin": "platform admin"})
+        self.assertEqual(ctx["app"]["name"], "dashboard")
+        self.assertEqual(ctx["login"]["start"], "/workspaces")
+        self.assertEqual(ctx["warnings"], [])
+
+    def test_walks_up_from_a_subdir(self):
+        with tmpdir() as d:
+            proj, cfg = make_project(d, PROJECT, SERVERS)
+            sub = proj / "a" / "b"
+            sub.mkdir(parents=True)
+            self.assertEqual(tbc.find_tb_dir(sub), (proj / ".test-browser").resolve())
+
+    def test_url_target_matches_origin_and_trailing_slash_is_dropped(self):
+        with tmpdir() as d:
+            proj, cfg = make_project(d, PROJECT, SERVERS)
+            with EnvPatch(TEST_BROWSER_CONFIG_HOME=cfg):
+                ctx = tbc.context(proj, target="https://dev3.example.test/workspaces")
+        self.assertEqual(ctx["target"]["name"], "dev3")
+        self.assertEqual(ctx["target"]["origin"], "https://dev3.example.test")
+        self.assertEqual(ctx["target"]["login"], "manual")
+
+    def test_unknown_target_is_no_server_with_fix(self):
+        with tmpdir() as d:
+            proj, cfg = make_project(d, PROJECT, SERVERS)
+            with EnvPatch(TEST_BROWSER_CONFIG_HOME=cfg):
+                with self.assertRaises(tbc.ContextError) as e:
+                    tbc.context(proj, target="dev9")
+        self.assertEqual(e.exception.code, "NO_SERVER")
+        self.assertIn("[dev9]", e.exception.fix)
+        self.assertIn("known: dev1, dev3", e.exception.message)
+
+    def test_missing_servers_file_is_no_server(self):
+        with tmpdir() as d:
+            proj, cfg = make_project(d, PROJECT)
+            with EnvPatch(TEST_BROWSER_CONFIG_HOME=cfg):
+                with self.assertRaises(tbc.ContextError) as e:
+                    tbc.context(proj)
+        self.assertEqual(e.exception.code, "NO_SERVER")
+        self.assertIn("servers.toml", e.exception.fix)
+
+    def test_no_test_browser_dir_is_no_project(self):
+        with tmpdir() as d:
+            with self.assertRaises(tbc.ContextError) as e:
+                tbc.context(d)
+        self.assertEqual(e.exception.code, "NO_PROJECT")
+
+    def test_legacy_env_local_fallback(self):
+        with tmpdir() as d:
+            proj, _ = make_project(d, None, extra={".env.local": "TEST_BROWSER_USERNAME=x\n"})
+            ctx = tbc.context(proj)
+        self.assertEqual(ctx["mode"], "legacy")
+        self.assertTrue(ctx["env_file"].endswith(".test-browser/.env.local"))
+
+    def test_bad_id_and_bad_login_mode_are_bad_config(self):
+        with tmpdir() as d:
+            proj, cfg = make_project(d, 'id = "Bad Id"\n', SERVERS)
+            with EnvPatch(TEST_BROWSER_CONFIG_HOME=cfg):
+                with self.assertRaises(tbc.ContextError) as e:
+                    tbc.context(proj)
+        self.assertEqual(e.exception.code, "BAD_CONFIG")
+        with tmpdir() as d:
+            proj, cfg = make_project(d, PROJECT, '[x]\norigin = "https://x.test"\nlogin = "sso"\n')
+            with EnvPatch(TEST_BROWSER_CONFIG_HOME=cfg):
+                with self.assertRaises(tbc.ContextError) as e:
+                    tbc.context(proj)
+        self.assertEqual(e.exception.code, "BAD_CONFIG")
+
+    def test_unknown_keys_are_warnings(self):
+        with tmpdir() as d:
+            proj, cfg = make_project(d, 'colour = "red"\n' + PROJECT,
+                                     SERVERS + '[dev4]\norigin = "https://d4.test"\npassword = "nope"\n')
+            with EnvPatch(TEST_BROWSER_CONFIG_HOME=cfg):
+                ctx = tbc.context(proj)
+        self.assertIn("project.toml: unknown key 'colour'", ctx["warnings"])
+        self.assertIn("servers.toml [dev4]: unknown key 'password'", ctx["warnings"])
+        self.assertNotIn("password", json.dumps(ctx["servers"]))
+
+    def test_cli_prints_json_and_exit_2_on_stop(self):
+        with tmpdir() as d:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = tbc.main(["--dir", d])
+        self.assertEqual(rc, 2)
+        self.assertEqual(json.loads(buf.getvalue())["status"], "NO_PROJECT")
+
+
+if __name__ == "__main__":
+    unittest.main()
