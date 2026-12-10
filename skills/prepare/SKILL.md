@@ -198,7 +198,7 @@ Kept light, because `brainstorming` re-explores intent.
 <Any constraints, hints, exact names/values, or implementation notes to honor.>
 
 ## Verification targets
-<Where the area can be seen today — app URLs/routes, Storybook stories, environment — one per line, with what each is for and any setup it needs (e.g. "editable", "beta profile"). Read by `discover` early and reused by `smoke-test` at verify.>
+<Where the area can be seen today — app URLs/routes, Storybook stories, environment — one per line, with what each is for and any setup it needs (e.g. "editable", "beta profile"). Read by `discover` early and reused by `smoke-test-builder` at verify.>
 ```
 
 ### UAT ledger template

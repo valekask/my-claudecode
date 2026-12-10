@@ -54,7 +54,7 @@ These boundaries are **load-bearing**: another skill owns each one, and duplicat
 - **Never write or amend a spec, or add/renumber/reword Acceptance Criteria.** `brainstorming` owns the spec and its AC.
 - **No worktree or branch creation** — management's `scaffold` owns isolation.
 - **No quality gates and no formatting pass** — `polish` owns the build, the reviews, and the formatter. Don't run them "while you're here".
-- **No serving the app and no browser verification** — `smoke-test` (or management's smoke worker) owns that.
+- **No serving the app and no browser verification** — `smoke-test-runner` (or management's smoke worker) owns that.
 - **No git writes: no commit, no push, no PR, no Jira/tracker update** — `ship` and `open-pr` own those.
 - **No subagents.** Inline execution is the entire point; the two-stage review belongs to `subagent-driven-development`.
 
@@ -79,7 +79,7 @@ Without a plan there is no approved structure, so **the spec is the structure**.
 
 ## Acceptance Criteria: what's traced and what isn't
 
-**The plan phase is what normally maps each AC to a unit test or explicitly declines it.** Skipping the plan means this lane's ACs are **browser-proven or waived** — proven later by `smoke-test`, or waived as having no machine-observable surface. Unit tests are still written; they're just **not AC-traced**.
+**The plan phase is what normally maps each AC to a unit test or explicitly declines it.** Skipping the plan means this lane's ACs are **browser-proven or waived** — proven later by `smoke-test-runner`, or waived as having no machine-observable surface. Unit tests are still written; they're just **not AC-traced**.
 
 Say this in the result file rather than leaving it implicit: downstream `ship` gates read that ledger, and an untraced AC that looks traced is worse than one that's honestly marked. List the spec's AC in the result file with, for each, either the test that happens to cover it or `browser` / `waived`.
 
