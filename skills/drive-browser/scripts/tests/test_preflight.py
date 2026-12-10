@@ -29,7 +29,10 @@ class PreflightTest(unittest.TestCase):
                    '[local]\nserve = "npx nx serve demo --port {port}"\nneeds = "a backend on :8080"\n')
         servers = (f'[dev1]\norigin = "http://localhost:{p}"\nwrites = true\n'
                    f'[gw]\norigin = "http://localhost:{p}"\nlogin = "manual"\n'
-                   '[local]\norigin = "http://127.0.0.1:9"\n')
+                   '[local]\norigin = "http://127.0.0.1:9"\n'
+                   '[local-4201]\norigin = "http://127.0.0.1:9"\n'
+                   '[mybox]\norigin = "http://localhost:9"\n'
+                   '[remote]\norigin = "http://remote.invalid:9"\n')
         creds = f'[dev1.admin]\nlogin = "a"\npassword = "{DUMMY_PASSWORD}"\n'
         cls.proj, cls.cfg = make_project(cls.d.name, project, servers, creds)
         cls.env = EnvPatch(TEST_BROWSER_CONFIG_HOME=cls.cfg, TEST_BROWSER_STATE_DIR=Path(cls.d.name) / "s")
@@ -77,8 +80,20 @@ class PreflightTest(unittest.TestCase):
     def test_local_unreachable_gives_serve_command(self):
         rc, rec = self.run_pf("--target", "local")
         self.assertEqual((rc, rec["status"]), (2, "UNREACHABLE"))
-        self.assertIn("start the app: npx nx serve demo", rec["fix"])
+        self.assertIn("start the app: npx nx serve demo --port 9", rec["fix"])
         self.assertIn("a backend on :8080", rec["fix"])
+
+    def test_local_named_and_localhost_servers_give_serve_command_with_port(self):
+        # regression: only a server named exactly `local` got the serve line
+        for name in ("local-4201", "mybox"):
+            rc, rec = self.run_pf("--target", name)
+            self.assertEqual((rc, rec["status"]), (2, "UNREACHABLE"), name)
+            self.assertIn("start the app: npx nx serve demo --port 9", rec["fix"], name)
+
+    def test_remote_unreachable_gives_no_serve_command(self):
+        rc, rec = self.run_pf("--target", "remote")
+        self.assertEqual((rc, rec["status"]), (2, "UNREACHABLE"))
+        self.assertNotIn("start the app", rec["fix"])
 
     def test_unreadable_profiles_is_a_note_not_a_stop(self):
         (self.proj / ".test-browser" / "project.toml").write_text(

@@ -8,7 +8,9 @@ Checks, in order — the first failure stops:
   NO_SERVER                the target is not in ~/.config/test-browser/<id>/servers.toml
   NO_CREDS                 an actor has no [<server>.<actor>] login + password
                            (asked through `login.py --check`: only login.py reads credentials.toml)
-  UNREACHABLE              the origin does not answer over HTTP (any HTTP status counts as an answer)
+  UNREACHABLE              the origin does not answer over HTTP (any HTTP status counts as an answer);
+                           for a local server (`local`, `local-*`, or a localhost origin) the fix line is
+                           project.toml [local] serve, with {port} = the origin's port
   PROFILE_MISMATCH         live profiles (project.toml [profiles]) differ from --profiles
 A login = "manual" server needs no credentials. Profiles that cannot be read without a login
 (HTTP 401/403, not JSON) are NOT a stop: `profiles_live` is null and a note says to read them in
@@ -28,6 +30,7 @@ import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tbcontext as tbc  # noqa: E402
@@ -67,6 +70,12 @@ def check_creds(target, actor, start_dir):
         raise Stop(rec.get("status") or "NO_CREDS", rec.get("message") or "", rec.get("fix") or "")
 
 
+def is_local(t):
+    """A server this machine serves: named `local` or `local-*`, or an origin on localhost."""
+    host = urlsplit(t["origin"]).hostname or ""
+    return t["name"] == "local" or t["name"].startswith("local-") or host in ("localhost", "127.0.0.1", "::1")
+
+
 def field(data, dotted):
     for part in dotted.split("."):
         if not isinstance(data, dict):
@@ -96,8 +105,9 @@ def preflight(target, actors=(), profiles=None, start_dir=None):
         http_get(t["origin"] + "/")
     except (OSError, ValueError) as e:
         local = ctx.get("local") or {}
-        if t["name"] == "local" and local.get("serve"):
-            fix = f"start the app: {local['serve']}" + (f" (needs {local['needs']})" if local.get("needs") else "")
+        if is_local(t) and local.get("serve"):
+            serve = local["serve"].replace("{port}", str(urlsplit(t["origin"]).port or "{port}"))
+            fix = f"start the app: {serve}" + (f" (needs {local['needs']})" if local.get("needs") else "")
         else:
             fix = f"check that {t['origin']} is up and reachable from this machine (VPN?)"
         reason = getattr(e, "reason", e)
