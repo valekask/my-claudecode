@@ -190,6 +190,35 @@ def failure_html(f):
     return f'<section class="failure"><h4>Failure detail</h4><dl class="facts">{body}</dl></section>'
 
 
+def identity_html(actor, rec):
+    """One actor's live identity (D37): a summary line, the permissions on demand."""
+    if not isinstance(rec, dict):
+        return ""
+    perms = rec.get("permissions")
+    if perms is None:
+        return f'<div><span class="mono">{esc(actor)}</span>: not read — {esc(rec.get("error") or "")}</div>'
+    head = f'<span class="mono">{esc(actor)}</span>: {len(perms)} permissions'
+    if isinstance(rec.get("roles"), list):
+        head += f'; roles <code>{esc(", ".join(rec["roles"]) or "—")}</code>'
+    if rec.get("error"):
+        head += f" ({esc(rec['error'])})"
+    return (f'<details class="ident"><summary>{head}</summary>'
+            f'<code>{esc(", ".join(perms) or "—")}</code></details>')
+
+
+def permissions_html(perms, live):
+    """A scenario's permissions (role: has / has not), marked where the actor's live set differs."""
+    if not isinstance(perms, dict) or not perms:
+        return ""
+    items = []
+    for name, want in sorted(perms.items()):
+        txt = f'<code>{esc(name)}</code> {"yes" if want else "no"}'
+        if isinstance(live, list) and (name in live) != bool(want):
+            txt = f'<span class="perm-diff">{txt} — live {"yes" if name in live else "no"}</span>'
+        items.append(txt)
+    return f'<p class="reason"><strong>Permissions (role):</strong> {", ".join(items)}</p>'
+
+
 def simple_list(items, fmt):
     lis = "".join(f"<li>{fmt(x)}</li>" for x in items)
     return f'<ul class="qs">{lis}</ul>'
@@ -244,6 +273,9 @@ def render(result_path, out=None, link=None):
                                   f"expected <code>{esc(', '.join(env.get('profiles_expected') or ['—']))}</code>"))
     if env.get("build"):
         facts.append(("Build", f"<code>{esc(env['build'])}</code>"))
+    ident = env.get("identity") if isinstance(env.get("identity"), dict) else {}
+    if ident:
+        facts.append(("Identity", "".join(identity_html(a, r) for a, r in ident.items())))
     for k in ("tree", "stamp", "commit"):
         if isinstance(J.get(k), str):
             facts.append((k.title(), f"<code>{esc(J[k])}</code>"))
@@ -303,12 +335,17 @@ def render(result_path, out=None, link=None):
         covers = f'<span class="covers">covers {esc(", ".join(s.get("covers") or []))}</span>' if s.get("covers") else ""
         actor = f'<span class="covers">as {esc(s["actor"])}</span>' if s.get("actor") else ""
         reason = f'<p class="reason"><strong>Reason:</strong> {md_inline(s["reason"])}</p>' if s.get("reason") else ""
+        role = f'<span class="covers">role {esc(s["role"])}</span>' if s.get("role") else ""
+        live = (ident.get(s.get("actor")) or {}).get("permissions")
+        reason += permissions_html(s.get("permissions"), live)
+        if s.get("role_note"):
+            reason += f'<p class="reason"><strong>Role note:</strong> {md_inline(s["role_note"])}</p>'
         fail = failure_html(s.get("failure")) if s["status"] in LINK_ON_TOP else ""
         cards.append(f"""
 <article class="card c-{cls}" id="{esc(s['id'])}">
   <header class="card-h">
     <h3><span class="sid">{esc(s['id'])}</span> {esc(s['title'])}</h3>
-    <div class="meta">{badge(s['status'])}{actor}{covers}<a class="top" href="#summary">↑ summary</a></div>
+    <div class="meta">{badge(s['status'])}{actor}{role}{covers}<a class="top" href="#summary">↑ summary</a></div>
   </header>
   {links if top else ""}{reason}
   <div class="card-b">
@@ -465,6 +502,7 @@ background:var(--code-bg);padding:6px 8px;border-radius:6px}
 .failure .facts{margin-top:4px} ul.reqs{margin:0;padding-left:18px}
 .stop{margin-top:14px;padding:10px 12px;border-radius:8px;background:var(--fail-bg);color:var(--text)}
 .reason{margin:0 0 10px} .covers{white-space:nowrap}
+.perm-diff{color:var(--known);font-weight:600} .ident summary{cursor:pointer} .ident code{display:block;margin:4px 0 6px;white-space:normal}
 """
 
 JS = r"""

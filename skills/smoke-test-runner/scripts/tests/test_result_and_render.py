@@ -240,6 +240,26 @@ class ResultTest(unittest.TestCase):
         self.assertIn("https://tracker.example.test/FNA-1", html)
         self.assertNotIn("soramaki", html)
 
+    def test_render_identity_permissions_and_role_note(self):
+        path = self.filled()
+        doc = json.loads(path.read_text())
+        doc["environment"]["identity"] = {"admin": {"permissions": ["PERM_DOWNLOAD"], "roles": ["ROLE_ADMIN"]},
+                                          "user": {"permissions": None, "error": "live permissions not read: HTTP 401"}}
+        doc["scenarios"][0].update(role="admin", permissions={"PERM_USER_INVITE": True, "PERM_DOWNLOAD": True},
+                                   role_note="admin on dev1 lacks PERM_USER_INVITE live — judged by the permissions")
+        path.write_text(json.dumps(doc))
+        quiet(result.finalize, path, True)
+        rc, _ = quiet(render.main, [str(path), "--out", str(self.dir / "r.html")])
+        self.assertEqual(rc, 0)
+        html = (self.dir / "r.html").read_text()
+        self.assertIn("admin</span>: 1 permissions; roles <code>ROLE_ADMIN</code>", html)
+        self.assertIn("<code>PERM_DOWNLOAD</code>", html)
+        self.assertIn("user</span>: not read — live permissions not read: HTTP 401", html)
+        self.assertIn("role admin</span>", html)
+        self.assertIn('<span class="perm-diff"><code>PERM_USER_INVITE</code> yes — live no</span>', html)
+        self.assertIn("<code>PERM_DOWNLOAD</code> yes,", html)  # matches live: not marked
+        self.assertIn("<strong>Role note:</strong> admin on dev1 lacks PERM_USER_INVITE live", html)
+
     def test_render_preflight_stop_and_missing_files(self):
         stop = {"status": "NO_CREDS", "message": "no [dev1.user]", "fix": "add [dev1.user]"}
         path, doc = result.init(self.sc, self.out, preflight=stop)
