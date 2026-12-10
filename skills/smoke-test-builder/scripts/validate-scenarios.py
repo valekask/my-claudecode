@@ -9,7 +9,7 @@ Shape:
     "id": "FNA-15986-smoke",                       required
     "source": "FNA-15986 spec AC-1..AC-6",         optional: where the scenarios came from
     "target": "dev1",                              required: a servers.toml name, or a URL
-    "profiles": ["sso-stateless"],                 optional: the runner stops on a live mismatch
+    "profiles": ["sso-stateless"],                 optional: the runner stops when one is not live
     "scenarios": [                                 required, at least one
       { "id": "S1", "title": "…", "actor": "admin", "route": "/users",
         "covers": ["AC-1"],                        optional

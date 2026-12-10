@@ -144,7 +144,7 @@ Only these stops (D15); the first failure stops the run with one fix line (D9):
 | `NO_SERVER` | the target is not in `servers.toml` (or the file is missing) |
 | `NO_CREDS` | an actor has no `[<server>.<actor>]` login + password (placeholder `CHANGE_ME` counts as missing) |
 | `UNREACHABLE` | the origin gives no HTTP answer; for a local server (`local`, `local-*`, or a `localhost` origin), the fix line is the `[local] serve` command with `{port}` = the origin's port |
-| `PROFILE_MISMATCH` | live profiles differ from the expected ones |
+| `PROFILE_MISMATCH` | an expected profile is not live (a subset check: extra live profiles are fine) |
 
 A `login = "manual"` server needs no credentials. Profiles that need a login to read are a
 **note**, not a stop: read them in the logged-in session —

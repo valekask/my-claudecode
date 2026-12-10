@@ -60,7 +60,16 @@ class PreflightTest(unittest.TestCase):
         rc, rec = self.run_pf("--target", "dev1", "--profiles", "keycloak")
         self.assertEqual((rc, rec["status"]), (2, "PROFILE_MISMATCH"))
         self.assertIn("expect", rec["message"])
+        self.assertIn("missing: ['keycloak']", rec["message"])
         self.assertTrue(rec["fix"])
+
+    def test_expected_profiles_are_a_subset_of_live(self):
+        # regression: an exact set match stopped a run on a server with extra profiles
+        rc, rec = self.run_pf("--target", "dev1", "--profiles", "sso-stateless")
+        self.assertEqual(rc, 0, rec)
+        self.assertEqual(sorted(rec["profiles_live"]), ["embedded-auth-server", "sso-stateless"])
+        rc, rec = self.run_pf("--target", "dev1", "--profiles", "sso-stateless,keycloak")
+        self.assertEqual((rc, rec["status"]), (2, "PROFILE_MISMATCH"))
 
     def test_no_creds_for_actor(self):
         rc, rec = self.run_pf("--target", "dev1", "--actors", "admin,user")

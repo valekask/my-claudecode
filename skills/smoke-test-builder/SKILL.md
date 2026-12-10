@@ -57,8 +57,9 @@ file before the run (D5): scenarios are cheap to fix on paper and expensive in a
    `(cross-app)`). Never invent an AC. A cross-app surface that no AC relates to: name it in
    your summary to the person (not in the file).
 5. **Profiles.** When the AC depend on server profiles (app-map Profiles table), set the file's
-   `profiles` to what the target must run; the runner stops on a mismatch. A scenario that
-   needs another server holds its own `target` (+ `profiles`).
+   `profiles` to only the profiles the AC depend on; the runner stops when one of them is not
+   live (extra live profiles are fine). A scenario that needs another server holds its own
+   `target` (+ `profiles`).
 6. **Test data.** Reference a `test-data.md` recipe or catalog item in the steps ("Use a user
    from *Find → agent users*"). Created objects carry the run id and the project's prefix
    (for example `agent-`), as `test-data.md` says.

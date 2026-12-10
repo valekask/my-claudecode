@@ -11,7 +11,9 @@ Checks, in order — the first failure stops:
   UNREACHABLE              the origin does not answer over HTTP (any HTTP status counts as an answer);
                            for a local server (`local`, `local-*`, or a localhost origin) the fix line is
                            project.toml [local] serve, with {port} = the origin's port
-  PROFILE_MISMATCH         live profiles (project.toml [profiles]) differ from --profiles
+  PROFILE_MISMATCH         an expected profile (--profiles) is not live (project.toml [profiles]);
+                           a subset check: extra live profiles are fine, a scenario names only
+                           the profiles it depends on
 A login = "manual" server needs no credentials. Profiles that cannot be read without a login
 (HTTP 401/403, not JSON) are NOT a stop: `profiles_live` is null and a note says to read them in
 the logged-in session. No identity, role or version checks (D15).
@@ -126,9 +128,11 @@ def preflight(target, actors=(), profiles=None, start_dir=None):
             val = [x.strip() for x in val.split(",") if x.strip()]
         if isinstance(val, list):
             live = [str(x) for x in val]
-            if sorted(set(live)) != sorted(set(profiles)):
+            missing = sorted(set(profiles) - set(live))
+            if missing:
                 raise Stop("PROFILE_MISMATCH",
-                           f"{t['name']} runs profiles {live}, the scenarios expect {sorted(profiles)}",
+                           f"{t['name']} runs profiles {live}, the scenarios expect {sorted(profiles)} "
+                           f"(missing: {missing})",
                            "pick a server with the expected profiles (--target), or fix `profiles` in the scenario file")
         else:
             notes.append(f"profiles: not readable without a login (HTTP {status}); read "

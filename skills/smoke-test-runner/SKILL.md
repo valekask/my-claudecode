@@ -97,8 +97,9 @@ in this run (the script allows 2 submits anyway).
 
 **Profiles:** when the file has `profiles` and preflight could not read them
 (`profiles_live` null), read them in the session (`drive-browser` → Preflight). Record
-`environment.profiles` and `environment.profiles_expected`. A mismatch is a stop with
-`PROFILE_MISMATCH` (live vs expected in the message).
+`environment.profiles` and `environment.profiles_expected`. An expected profile that is not
+live is a stop with `PROFILE_MISMATCH` (live vs expected in the message). Extra live profiles
+are fine: the check is expected ⊆ live.
 
 ### 5 — Run each scenario
 
