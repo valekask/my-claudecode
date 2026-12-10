@@ -181,6 +181,50 @@ class ResultTest(unittest.TestCase):
         doc["tree"] = "abc123"
         self.assertEqual(result.validate(doc, path.parent, True, SCENARIOS)[0], [])
 
+    def test_identity_and_role_keys(self):
+        sc = json.loads(self.sc.read_text())
+        sc["scenarios"][0].update(role="admin", permissions={"PERM_USER_INVITE": True})
+        self.sc.write_text(json.dumps(sc))
+        path = self.filled()
+        doc = json.loads(path.read_text())
+        self.assertEqual(doc["scenarios"][0]["role"], "admin")                       # copied by init
+        self.assertEqual(doc["scenarios"][0]["permissions"], {"PERM_USER_INVITE": True})
+        self.assertNotIn("role", doc["scenarios"][1])                                # optional
+        doc["environment"]["identity"] = {
+            "admin": {"permissions": ["PERM_USER_INVITE"], "roles": ["ROLE_ADMIN"]},
+            "user": {"permissions": None, "error": "live permissions not read: /userinfo/: HTTP 401"}}
+        path.write_text(json.dumps(doc))
+        rc, out = quiet(result.finalize, path, True)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("differs live", out)
+        # the live set differs from the scenario's permissions → WARN until a role_note is set
+        doc = json.loads(path.read_text())
+        doc["environment"]["identity"]["admin"]["permissions"] = []
+        errs, warns = result.validate(doc, path.parent, True, sc)
+        self.assertEqual(errs, [])
+        self.assertTrue(any("(S1): actor 'admin' differs live on PERM_USER_INVITE" in w for w in warns), warns)
+        doc["scenarios"][0]["role_note"] = ("role admin usually has PERM_USER_INVITE; admin on dev1 lacks it live "
+                                            "— judged by the permissions: the button is hidden; AC-1 not proven")
+        errs, warns = result.validate(doc, path.parent, True, sc)
+        self.assertFalse(any("differs live" in w for w in warns), warns)
+
+    def test_identity_shape_errors(self):
+        path = self.filled()
+        quiet(result.finalize, path, True)
+        doc = json.loads(path.read_text())
+        doc["environment"]["identity"] = {"admin": {"permissions": None}, "user": {"permissions": "PERM_A", "token": "x"},
+                                          "viewer": {"permissions": [], "roles": "R"}}
+        doc["scenarios"][0].update(role="", role_note="", permissions=["PERM_A"])
+        errs, _ = result.validate(doc, path.parent, True, SCENARIOS)
+        joined = "\n".join(errs)
+        self.assertIn("identity.admin: permissions null needs an error", joined)
+        self.assertIn("identity.user: only permissions, roles, error are allowed: ['token']", joined)
+        self.assertIn("identity.user.permissions: must be a list of strings or null", joined)
+        self.assertIn("identity.viewer.roles: must be a list of strings", joined)
+        self.assertIn("(S1).role: must be a non-empty string", joined)
+        self.assertIn("(S1).role_note: must be a non-empty string", joined)
+        self.assertIn("(S1).permissions: must be an object", joined)
+
     def test_render_report(self):
         path = self.filled(level="full")
         quiet(result.finalize, path, True)

@@ -1,6 +1,6 @@
 ---
 name: drive-browser
-description: Drive a real web app in a browser — open pages, read the accessibility tree, click/fill/select, capture screenshots + console, reusing a persistent authenticated session per server + actor to minimise logins. The mechanical primitive for browser interaction; it carries no scenarios, no verdict, and no git/diff knowledge. Project facts come from the project's `.test-browser/` dir (project.toml, app-maps); servers and per-server credentials come from `~/.config/test-browser/<project-id>/`. Runs the preflight and the login (`login.py` — the agent never sees a password). Reused by `smoke-test-runner` (scenario verification), `discover` (current behaviour) and `review-evidence` (reproducing findings). Use when you need to operate a running app in a browser, or as the driving layer another skill calls.
+description: Drive a real web app in a browser — open pages, read the accessibility tree, click/fill/select, capture screenshots + console, reusing a persistent authenticated session per server + actor to minimise logins. The mechanical primitive for browser interaction; it carries no scenarios, no verdict, and no git/diff knowledge. Project facts come from the project's `.test-browser/` dir (project.toml, app-maps); servers and per-server credentials come from `~/.config/test-browser/<project-id>/`. Runs the preflight and the login (`login.py` — the agent never sees a password), and after a login reads the account's live permissions (and roles) when the project's `[identity]` says where. Reused by `smoke-test-runner` (scenario verification), `discover` (current behaviour) and `review-evidence` (reproducing findings). Use when you need to operate a running app in a browser, or as the driving layer another skill calls.
 ---
 
 # Drive-browser
@@ -44,7 +44,7 @@ passwords (through a short-lived 0600 `run-code` file, and it clears a refused f
 | Layer | Where | Holds | Who reads it |
 |---|---|---|---|
 | **project** (committed) | `<repo>/.test-browser/` | `project.toml`, app-maps, `test-data.md`, `README.md` | scripts read `project.toml`; agents read the rest |
-| **external** (not secret) | `~/.config/test-browser/<id>/servers.toml` | servers: `origin`, `writes`, `login = "manual"`, `[<server>.actors]` | scripts and agents |
+| **external** (not secret) | `~/.config/test-browser/<id>/servers.toml` | servers: `origin`, `writes`, `login = "manual"`, `[<server>.actors]` (account names only) | scripts and agents |
 | **personal** (secret) | `~/.config/test-browser/<id>/credentials.toml` (chmod 600) | `[<server>.<actor>] login, password` | **`login.py` only** |
 
 `<id>` = `id` in `project.toml`.
@@ -53,7 +53,7 @@ passwords (through a short-lived 0600 `run-code` file, and it clears a refused f
 <repo>/.test-browser/
 ├── README.md            # committed — the apps, how to open them, the setup step + empty templates
 ├── project.toml         # committed — values scripts need; no secrets, no servers
-├── app-map.md           # committed — routes, selectors, load landmarks, Profiles table, sandbox + write rules, file → route
+├── app-map.md           # committed — routes, selectors, load landmarks, Profiles, Roles + Permissions tables, sandbox + write rules, file → route
 ├── app-map-<app>.md     # committed, optional — another app in this repo
 ├── test-data.md         # committed, optional — loaded on demand only
 └── .temp/               # git-ignored — run output, login attempt counter
@@ -82,6 +82,16 @@ start = "/workspaces"               # a PROTECTED route — opening it forces th
 ready = 'role=button[name="User menu"]'   # visible only when logged in (recommended)
 # user = "…"  pass = "…"  submit = "…"     # only if the generic form fill fails
 
+[identity]                          # the account's live permissions, read after a login (D37)
+source       = "/userinfo/"         # endpoint, fetched in the logged-in page
+permissions  = "permissions"        # field path (dotted) of the permissions list
+login        = "username"           # optional: field path of the login name (fills {login})
+roles_source = "/rest/settings/application/{login}"   # optional: endpoint with the role names
+roles        = "roles"              # optional: field path of the role list (roles_source, else source)
+# auth  = "auto"                    # auto (default): plain fetch, then the page's bearer token on 401/403
+#                                   # | cookie | bearer
+# token = "localStorage.access_token"   # where the page keeps the bearer token (default)
+
 [local]                             # how to open the app on this machine
 serve = "npx nx serve fna-ui --port {port}"
 ready = "Compiled successfully"
@@ -95,8 +105,8 @@ User level (templates for the person; never write `credentials.toml` yourself):
 [dev1]
 origin = "https://dev1.example.com"
 writes = true
-[dev1.actors]                       # actor = role in words; no secrets
-admin = "platform admin"
+[dev1.actors]                       # actor = account name; what it can do is read live (D37). No secrets
+admin = "agent admin account"
 [dev3]
 origin = "https://dev3.example.com"
 login = "manual"                    # a person logs in once in a headed window
@@ -149,7 +159,8 @@ Only these stops (D15); the first failure stops the run with one fix line (D9):
 A `login = "manual"` server needs no credentials. Profiles that need a login to read are a
 **note**, not a stop: read them in the logged-in session —
 `playwright-cli -s=<session> --raw eval "async () => (await (await fetch('<source>')).json())['<field>']"`.
-No identity, role or version checks.
+No identity gate, no role or version checks: the live identity is read after the login
+(below) and is never a stop.
 
 On a stop: report the code, the message and the fix line to the caller, and **stop**. Never
 work around a missing server or credential.
@@ -176,7 +187,7 @@ scripts/login.py <session> --server <server|url> --actor <actor> [--route /path 
 
 | Output | Exit | Then |
 |---|---|---|
-| `REUSED` / `LOGGED_IN` | 0 | go on |
+| `REUSED` / `LOGGED_IN` | 0 | go on (with the live identity, when `[identity]` is set) |
 | `REFUSED` + the visible error text | 1 | stop: wrong login or password (the fix line names the section) |
 | `LOGIN_FAILED` | 1 | stop: no form, two-step login, ready marker missing, or the attempt limit |
 | `MANUAL_NEEDED` | 1 | stop: nobody logged in in the headed window in time |
@@ -199,6 +210,26 @@ scripts/login.py <session> --server <server|url> --actor <actor> [--route /path 
   nonce check, a restored profile or an injected bearer fails on bootstrap. A live session
   is the reliable reuse path.
 
+## Identity (after login, D37)
+
+When `project.toml` has `[identity]`, `login.py` reads the account's **live permissions** (and
+**roles**, when `roles` is set) after every `REUSED` / `LOGGED_IN`, through the logged-in session —
+not with credentials:
+
+- A `fetch` **inside the page** of `source` (and `roles_source`, with `{login}` filled from the
+  `login` field). `auth = "auto"`: a plain fetch first; on 401/403 the same call with
+  `Authorization: Bearer <token>`, the token taken from the page's storage (`token`). The token, the
+  login name and the rest of the answers stay in the page; only the two lists come out.
+- Output: `identity: permissions=A,B roles=R` (text) or `"identity": {"permissions": [...],
+  "roles": [...]}` (`--json`; `roles` only when configured). Not readable →
+  `{"permissions": null, "error": "…"}`; roles not readable → the permissions plus
+  `"error": "roles not read: …"`. **Never a stop** — the caller notes it and goes on.
+- Cached per server + actor in `.test-browser/.temp/identity/<server>.<actor>.json`;
+  `tbcontext.py --target <server>` shows the cached ones under `target.identity` (no browser).
+- **Judge by permissions, not by the actor name or the role.** The role → permission mapping is
+  configurable per server; the app-map's Roles table gives only the usual set.
+- Never print or copy the token. A token in a URL, a log or an evidence file is a leak.
+
 ## Sessions and cleanup
 
 - Headless `playwright-cli` sessions shut down by themselves after **one hour idle**. Keep
@@ -219,7 +250,9 @@ scripts/login.py <session> --server <server|url> --actor <actor> [--route /path 
 - Read the app-map of the app whose `[apps.<name>] match` fits the target URL
   (`tbcontext.py --url <url>` names it). Load two maps only for a cross-app flow.
 - It is a **user's mental model** — routes, chrome, selector patterns, load landmarks,
-  terminology, Profiles table, sandbox and write rules — so you can infer new UI from patterns.
+  terminology, Profiles table, Roles table (role → usual permissions → what the user sees),
+  Permissions table (`PERM_*` → pages and actions it unlocks), sandbox and write rules — so you
+  can infer new UI from patterns.
 - **On a miss** (an element the map names won't resolve, or an unmapped screen): resolve it
   **live for this run only** via `snapshot`, note it as a **live fallback**; **do not rewrite
   the app-map.**

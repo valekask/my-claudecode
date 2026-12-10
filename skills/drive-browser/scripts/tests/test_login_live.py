@@ -15,12 +15,17 @@ import uuid
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from fakeapp import FakeApp
+from fakeapp import TOKEN, FakeApp
 from helpers import DUMMY_PASSWORD, EnvPatch, make_project, tmpdir
 
 import login
+import tbcontext as tbc
 
 HAVE_PC = shutil.which("playwright-cli") is not None
+PROJECT_TOML = 'id = "demo"\n[login]\nstart = "/app"\nready = \'role=button[name="User menu"]\'\n'
+# fna-ui style: permissions on /userinfo/, roles on a second endpoint by login, both need the bearer token
+IDENTITY_BEARER = ('[identity]\nsource = "/userinfo/"\npermissions = "permissions"\nlogin = "username"\n'
+                   'roles_source = "/rest/settings/application/{login}"\nroles = "roles"\n')
 
 
 def call(*argv):
@@ -41,8 +46,7 @@ class LiveLoginTest(unittest.TestCase):
                    f'[idp]\norigin = "http://localhost:{port}"\n')
         creds = (f'[fake.admin]\nlogin = "agent"\npassword = "{DUMMY_PASSWORD}"\n'
                  f'[fake.wrong]\nlogin = "agent"\npassword = "not-the-password"\n')
-        cls.proj, cls.cfg = make_project(cls.d.name, 'id = "demo"\n[login]\nstart = "/app"\n'
-                                                     'ready = \'role=button[name="User menu"]\'\n', servers, creds)
+        cls.proj, cls.cfg = make_project(cls.d.name, PROJECT_TOML + IDENTITY_BEARER, servers, creds)
         cls.sessions = []
         cls.cwd = os.getcwd()
         os.chdir(cls.proj)  # any .playwright-cli/ files land in the throw-away project
@@ -80,6 +84,54 @@ class LiveLoginTest(unittest.TestCase):
         self.assertTrue(out1.startswith("LOGGED_IN"), out1)
         self.assertTrue(out2.startswith("REUSED"), out2)
         self.assert_no_leak(out1, out2)
+
+    def set_identity(self, text):
+        (self.proj / ".test-browser" / "project.toml").write_text(PROJECT_TOML + text)
+
+    def test_identity_is_read_with_the_page_token_and_cached(self):
+        s = self.session()
+        with self.env("r-ident"):
+            rc, out = call(s, "--server", "fake", "--actor", "admin", "--json")
+            rc2, out2 = call(s, "--server", "fake", "--actor", "admin")
+        self.assertEqual(rc, 0, out)
+        rec = json.loads(out)
+        self.assertEqual(rec["status"], "LOGGED_IN")
+        self.assertEqual(rec["identity"], {"permissions": ["PERM_A", "PERM_B"], "roles": ["ROLE_PLATFORM"]})
+        self.assertTrue(out2.startswith("REUSED"), out2)
+        self.assertIn("identity: permissions=PERM_A,PERM_B roles=ROLE_PLATFORM", out2)
+        for o in (out, out2):  # the token, the login name and the rest of the answer stay in the page
+            for secret in (TOKEN, "agent@example.test", '"agent"', "username"):
+                self.assertNotIn(secret, o)
+        cached = json.loads((self.proj / ".test-browser/.temp/identity/fake.admin.json").read_text())
+        self.assertEqual(cached["permissions"], ["PERM_A", "PERM_B"])
+        self.assertNotIn(TOKEN, json.dumps(cached))
+        with EnvPatch(TEST_BROWSER_CONFIG_HOME=self.cfg):
+            ctx = tbc.context(self.proj, target="fake")
+        self.assertEqual(ctx["target"]["identity"]["admin"]["roles"], ["ROLE_PLATFORM"])
+        self.assert_no_leak(out, out2)
+
+    def test_identity_cookie_mode_and_unreadable_is_not_a_stop(self):
+        s = self.session()
+        try:
+            self.set_identity('[identity]\nsource = "/me-cookie"\npermissions = "perms"\nauth = "cookie"\n')
+            with self.env("r-ident2"):
+                rc, out = call(s, "--server", "fake", "--actor", "admin", "--json")
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(json.loads(out)["identity"], {"permissions": ["PERM_X", "PERM_Y"]})
+            # cookie only on a bearer API → 401; and a missing endpoint → 404: a note, never a stop
+            for ident, want in (('source = "/userinfo/"\npermissions = "permissions"\nauth = "cookie"\n', "HTTP 401"),
+                                ('source = "/nope"\npermissions = "permissions"\n', "HTTP 404"),
+                                ('source = "/userinfo/"\npermissions = "permissions"\ntoken = "sessionStorage.x"\n',
+                                 "no token at sessionStorage.x")):
+                self.set_identity("[identity]\n" + ident)
+                with self.env("r-ident2"):
+                    rc, out = call(s, "--server", "fake", "--actor", "admin", "--json")
+                rec = json.loads(out)
+                self.assertEqual((rc, rec["status"]), (0, "REUSED"), out)
+                self.assertIsNone(rec["identity"]["permissions"])
+                self.assertIn(want, rec["identity"]["error"])
+        finally:
+            self.set_identity(IDENTITY_BEARER)
 
     def test_hash_deep_link_opens_after_login(self):
         # The form post redirects to /app and drops the hash: login.py must open the deep link again.

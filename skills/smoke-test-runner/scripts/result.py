@@ -15,6 +15,15 @@ login.py codes map to the preflight codes: REFUSED → LOGIN_REFUSED, MANUAL_NEE
 Roll-up: verdict `blocked` when preflight is not OK; else `fail` when any scenario fails; else
 `blocked` when any is blocked; else `pass` (skipped and known allowed).
 
+Identity (D37), optional keys, still format 1:
+  environment.identity.<actor> = {"permissions": [..] | null, "roles"?: [..], "error"?: "…"}
+                                 the live identity login.py read for the actor (null + error: not read)
+  scenario "role", "permissions"  copied from the scenario file by init
+  scenario "role_note"            set by the runner when the actor's live permissions differ from the
+                                 usual set of the scenario's role; the status is judged by the permissions
+A scenario whose `permissions` disagree with its actor's live permissions and that has no role_note
+is a WARN.
+
 validate prints `OK <file>: <summary>` or `ERROR …` lines (+ `WARN …`). Exit 0 valid, 1 invalid,
 2 unreadable. Unknown top-level keys (for example `tree`) are allowed: consumers ignore them.
 """
@@ -96,12 +105,16 @@ def init(scenarios_path, out_dir, target=None, origin=None, evidence="fail", pre
     stopped = pf["status"] != "OK"
     scenarios = []
     for s in sc.get("scenarios") or []:
-        scenarios.append({
+        row = {
             "id": s["id"], "title": s["title"], "actor": s.get("actor"), "url": None,
             "covers": list(s.get("covers") or []), "status": "blocked",
             "reason": "preflight" if stopped else "not run",
             "expected": s.get("expected"), "actual": None,
-            "failure": empty_failure(), "evidence": []})
+            "failure": empty_failure(), "evidence": []}
+        for k in ("role", "permissions"):
+            if k in s:
+                row[k] = s[k]
+        scenarios.append(row)
     doc = {
         "format": 1,
         "id": sc.get("id"),
@@ -227,6 +240,54 @@ def _check_failure(where, f, errs):
             errs.append(f"{w}.count: must be a positive integer")
 
 
+def _check_identity(ident, errs):
+    """environment.identity → {actor: set(permissions)} of the readable ones."""
+    if ident is None:
+        return {}
+    if not isinstance(ident, dict):
+        errs.append("$.environment.identity: must be an object actor → {permissions, roles?}")
+        return {}
+    live = {}
+    for actor, rec in ident.items():
+        w = f"$.environment.identity.{actor}"
+        if not isinstance(rec, dict):
+            errs.append(f"{w}: must be {{permissions, roles?, error?}}")
+            continue
+        extra = set(rec) - {"permissions", "roles", "error"}
+        if extra:
+            errs.append(f"{w}: only permissions, roles, error are allowed: {sorted(extra)}")
+        perms = rec.get("permissions")
+        if perms is None:
+            if not _text(rec.get("error")):
+                errs.append(f"{w}: permissions null needs an error (why it was not read)")
+        elif not (isinstance(perms, list) and all(_text(x) for x in perms)):
+            errs.append(f"{w}.permissions: must be a list of strings or null")
+        else:
+            live[actor] = set(perms)
+        if "roles" in rec and not (isinstance(rec["roles"], list) and all(_text(x) for x in rec["roles"])):
+            errs.append(f"{w}.roles: must be a list of strings")
+        if "error" in rec and not _text(rec["error"]):
+            errs.append(f"{w}.error: must be a non-empty string")
+    return live
+
+
+def _check_role(w, s, identity, errs, warns):
+    if "role" in s and not _text(s["role"]):
+        errs.append(f"{w}.role: must be a non-empty string")
+    if "role_note" in s and not _text(s["role_note"]):
+        errs.append(f"{w}.role_note: must be a non-empty string")
+    perms = s.get("permissions")
+    if "permissions" in s and not (isinstance(perms, dict) and all(isinstance(v, bool) for v in perms.values())):
+        errs.append(f'{w}.permissions: must be an object {{"PERM_X": true|false}}')
+        return
+    live = identity.get(s.get("actor"))
+    if perms and live is not None and s.get("status") in ("pass", "fail", "known") and not _text(s.get("role_note")):
+        wrong = [p for p, want in sorted(perms.items()) if (p in live) != want]
+        if wrong:
+            warns.append(f"{w}: actor '{s.get('actor')}' differs live on {', '.join(wrong)} — add a role_note "
+                         f"and judge by the live permissions")
+
+
 def validate(doc, base, check_files=True, scenarios_doc=None):
     errs, warns = [], []
     if not isinstance(doc, dict):
@@ -268,6 +329,7 @@ def validate(doc, base, check_files=True, scenarios_doc=None):
     env = doc.get("environment")
     if env is not None and not isinstance(env, dict):
         errs.append("$.environment: must be an object")
+    identity = _check_identity((env or {}).get("identity") if isinstance(env, dict) else None, errs)
     for k in ("started", "finished"):
         if k == "finished" and doc.get(k) is None:
             warns.append("$.finished: not set yet (run finalize)")
@@ -300,6 +362,7 @@ def validate(doc, base, check_files=True, scenarios_doc=None):
         _check_url(f"{w}.url", s.get("url"), errs)
         if "covers" in s and not (isinstance(s["covers"], list) and all(_text(x) for x in s["covers"])):
             errs.append(f"{w}.covers: must be a list of strings")
+        _check_role(w, s, identity, errs, warns)
         if st in ("pass", "fail", "known"):
             for k in ("expected", "actual"):
                 if not _text(s.get(k)):

@@ -16,7 +16,8 @@ Checks, in order — the first failure stops:
                            the profiles it depends on
 A login = "manual" server needs no credentials. Profiles that cannot be read without a login
 (HTTP 401/403, not JSON) are NOT a stop: `profiles_live` is null and a note says to read them in
-the logged-in session. No identity, role or version checks (D15).
+the logged-in session. No identity, role or version checks (D15); login.py reads the live identity after a
+login (D37), never as a stop.
 
 Legacy project (no project.toml): only checks that the legacy .env.local is found.
 

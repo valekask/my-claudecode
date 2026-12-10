@@ -121,6 +121,66 @@ class ContextTest(unittest.TestCase):
         self.assertIn("servers.toml [dev4]: unknown key 'password'", ctx["warnings"])
         self.assertNotIn("password", json.dumps(ctx["servers"]))
 
+    IDENTITY = ('[identity]\nsource = "/userinfo/"\npermissions = "permissions"\nlogin = "username"\n'
+                'roles_source = "/rest/settings/application/{login}"\nroles = "roles"\n')
+
+    def test_identity_section_is_known_and_has_defaults(self):
+        # regression: fna-ui got "unknown key 'identity'"
+        with tmpdir() as d:
+            proj, cfg = make_project(d, PROJECT + self.IDENTITY, SERVERS)
+            with EnvPatch(TEST_BROWSER_CONFIG_HOME=cfg):
+                ctx = tbc.context(proj, target="dev1")
+        self.assertFalse([w for w in ctx["warnings"] if "identity" in w], ctx["warnings"])
+        self.assertEqual(ctx["identity"], {"source": "/userinfo/", "permissions": "permissions", "login": "username",
+                                           "roles_source": "/rest/settings/application/{login}", "roles": "roles",
+                                           "auth": "auto", "token": "localStorage.access_token"})
+        self.assertEqual(ctx["target"]["identity"], {})  # nothing cached yet
+
+    def test_identity_bad_config(self):
+        cases = {'source = "userinfo"\npermissions = "p"\n': "`source`",
+                 'source = "/u"\n': "`permissions`",
+                 'source = "/u"\npermissions = "p"\nroles_source = "/r"\n': "needs `roles`",
+                 'source = "/u"\npermissions = "p"\nroles_source = "/r/{login}"\nroles = "r"\n': "`login` is not set",
+                 'source = "/u"\npermissions = "p"\nauth = "basic"\n': "`auth`",
+                 'source = "/u"\npermissions = "p"\ntoken = "cookie.x"\n': "`token`"}
+        for body, want in cases.items():
+            with tmpdir() as d:
+                proj, cfg = make_project(d, PROJECT + "[identity]\n" + body, SERVERS)
+                with EnvPatch(TEST_BROWSER_CONFIG_HOME=cfg):
+                    with self.assertRaises(tbc.ContextError, msg=body) as e:
+                        tbc.context(proj)
+            self.assertEqual(e.exception.code, "BAD_CONFIG")
+            self.assertIn(want, e.exception.message)
+            self.assertTrue(e.exception.fix)
+
+    def test_identity_unknown_key_is_a_warning(self):
+        with tmpdir() as d:
+            proj, cfg = make_project(d, PROJECT + '[identity]\nsource = "/u"\npermissions = "p"\nfield = "x"\n', SERVERS)
+            with EnvPatch(TEST_BROWSER_CONFIG_HOME=cfg):
+                ctx = tbc.context(proj)
+        self.assertIn("project.toml [identity]: unknown key 'field'", ctx["warnings"])
+
+    def test_cached_identity_shows_on_the_target(self):
+        with tmpdir() as d:
+            proj, cfg = make_project(d, PROJECT + self.IDENTITY, SERVERS)
+            tb = proj / ".test-browser"
+            tbc.write_cached_identity(tb, "dev1", "admin", {"permissions": ["PERM_A"], "roles": ["R"]}, "2026-12-10T10:00:00Z")
+            tbc.write_cached_identity(tb, "dev1", "user", {"permissions": []}, "2026-12-10T10:00:00Z")  # not in actors
+            tbc.write_cached_identity(tb, "dev3", "admin", {"permissions": ["PERM_Z"]}, "2026-12-10T10:00:00Z")
+            with EnvPatch(TEST_BROWSER_CONFIG_HOME=cfg):
+                ctx = tbc.context(proj, target="dev1")
+        self.assertEqual(ctx["target"]["identity"], {
+            "admin": {"permissions": ["PERM_A"], "roles": ["R"], "read_at": "2026-12-10T10:00:00Z"},
+            "user": {"permissions": [], "read_at": "2026-12-10T10:00:00Z"}})
+
+    def test_no_identity_section_means_no_identity_key(self):
+        with tmpdir() as d:
+            proj, cfg = make_project(d, PROJECT, SERVERS)
+            with EnvPatch(TEST_BROWSER_CONFIG_HOME=cfg):
+                ctx = tbc.context(proj, target="dev1")
+        self.assertIsNone(ctx["identity"])
+        self.assertNotIn("identity", ctx["target"])
+
     def test_cli_prints_json_and_exit_2_on_stop(self):
         with tmpdir() as d:
             buf = io.StringIO()

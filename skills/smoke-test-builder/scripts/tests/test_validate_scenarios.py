@@ -102,6 +102,59 @@ class ValidateScenariosTest(unittest.TestCase):
             with redirect_stdout(buf):
                 self.assertEqual(vs.main([str(Path(d) / "missing.json")]), 2)
 
+    def test_role_and_permissions_are_optional_keys(self):
+        doc = copy.deepcopy(GOOD)
+        doc["scenarios"][0].update(role="admin", permissions={"PERM_USER_INVITE": True, "PERM_ROOT": False})
+        self.assertEqual(vs.validate(doc), ([], []))
+        for bad in ([], {}, ["PERM_A"], {"PERM_A": "yes"}, {"PERM A": True}):
+            doc["scenarios"][0]["permissions"] = bad
+            self.assertTrue(any("permissions: must be a non-empty object" in e for e in errors(doc)), bad)
+        doc["scenarios"][0]["permissions"] = {"PERM_A": True}
+        doc["scenarios"][0]["role"] = ""
+        self.assertIn("$.scenarios[0] (S1).role: must be a non-empty string", errors(doc))
+
+    def context(self, project, servers, doc, cache=None):
+        with tempfile.TemporaryDirectory() as d:
+            proj = Path(d) / "p"
+            (proj / ".test-browser").mkdir(parents=True)
+            (proj / ".test-browser" / "project.toml").write_text(project)
+            for (server, actor), perms in (cache or {}).items():
+                f = proj / ".test-browser" / ".temp" / "identity" / f"{server}.{actor}.json"
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(json.dumps({"permissions": perms, "read_at": "2026-12-10T10:00:00Z"}))
+            cfg = Path(d) / "cfg" / "demo"
+            cfg.mkdir(parents=True)
+            (cfg / "servers.toml").write_text(servers)
+            old_cwd, old_env = os.getcwd(), os.environ.get("TEST_BROWSER_CONFIG_HOME")
+            os.chdir(proj)
+            os.environ["TEST_BROWSER_CONFIG_HOME"] = str(Path(d) / "cfg")
+            try:
+                return vs.context_warnings(doc)
+            finally:
+                os.chdir(old_cwd)
+                if old_env is None:
+                    os.environ.pop("TEST_BROWSER_CONFIG_HOME", None)
+                else:
+                    os.environ["TEST_BROWSER_CONFIG_HOME"] = old_env
+
+    def test_context_checks_live_permissions(self):
+        project = 'id = "demo"\n[identity]\nsource = "/userinfo/"\npermissions = "permissions"\n'
+        servers = '[dev1]\norigin = "https://d1.test"\n[dev1.actors]\nadmin = "agent admin"\nuser = "agent user"\n'
+        doc = copy.deepcopy(GOOD)
+        del doc["scenarios"][1]
+        doc["scenarios"][0].update(role="admin", permissions={"PERM_USER_INVITE": True, "PERM_ROOT": False})
+        warns = self.context(project, servers, doc, {("dev1", "admin"): ["PERM_USER_INVITE"]})
+        self.assertEqual(warns, [])
+        warns = self.context(project, servers, doc, {("dev1", "admin"): ["PERM_ROOT"]})
+        self.assertEqual(len(warns), 1, warns)
+        self.assertIn("S1: actor 'admin' on dev1 does not cover the scenario live "
+                      "(PERM_ROOT present, PERM_USER_INVITE missing", warns[0])
+        warns = self.context(project, servers, doc)
+        self.assertTrue(warns[0].startswith("S1: no live permissions cached for dev1.admin"), warns)
+        self.assertIn("login.py demo-dev1-admin", warns[0])
+        # no [identity] in the project → no permission check
+        self.assertEqual(self.context('id = "demo"\n', servers, doc), [])
+
     def test_context_checks_servers_and_actors(self):
         with tempfile.TemporaryDirectory() as d:
             proj = Path(d) / "p"

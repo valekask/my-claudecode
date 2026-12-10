@@ -12,9 +12,16 @@ Legacy (no project.toml): `.test-browser/.env.local` (one user per project), fou
   2. the main working tree's .test-browser/.env.local   (a worktree does not carry the ignored file)
 This module reports only WHERE the legacy file is. login.py reads its values.
 
+Identity (D37): project.toml [identity] says where the account's live permissions are read after a
+login (source = an endpoint such as /userinfo, permissions = the field with the list; optional
+roles_source + roles for the role names, login = the field that fills {login}; auth/token when the
+API needs the page's bearer token). login.py reads them through the logged-in session and caches them per server + actor in
+<.test-browser>/.temp/identity/<server>.<actor>.json; `--target` shows the cached ones (no browser).
+
 CLI (prints one JSON object, no secrets):
   tbcontext.py                      the project: dir, id, apps, login, local, profiles, servers
-  tbcontext.py --target dev1        + the resolved target (name, origin, writes, login, actors)
+  tbcontext.py --target dev1        + the resolved target (name, origin, writes, login, actors,
+                                      identity: the cached live permissions per actor)
   tbcontext.py --url <url>          + the app whose `match` fits the URL (its app-map)
 Exit 0, or 2 with {"status": <CODE>, "message", "fix"} when the context is missing or wrong.
 
@@ -34,8 +41,9 @@ from urllib.parse import urlsplit
 TB_DIR = ".test-browser"
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 SERVER_KEYS = {"origin", "writes", "login", "actors"}
-PROJECT_KEYS = {"id", "apps", "profiles", "login", "local"}
+PROJECT_KEYS = {"id", "apps", "profiles", "login", "local", "identity"}
 LOGIN_KEYS = {"start", "ready", "user", "pass", "submit"}
+IDENTITY_KEYS = {"source", "permissions", "login", "roles_source", "roles", "auth", "token"}
 
 
 class ContextError(Exception):
@@ -140,14 +148,102 @@ def load_project(tb_dir):
             warnings.append(f"[apps.{name}] map file not found: {app['map']}")
     login = data.get("login") or {}
     warnings += [f"project.toml [login]: unknown key '{k}'" for k in login if k not in LOGIN_KEYS]
+    identity = load_identity_config(data.get("identity"), path, warnings)
     return {
         "id": pid,
         "apps": {n: {"map": a["map"], "match": a.get("match", "/")} for n, a in apps.items()},
         "profiles": data.get("profiles") or None,
         "login": {k: login.get(k) for k in LOGIN_KEYS},
         "local": data.get("local") or None,
+        "identity": identity,
         "_warnings": warnings,
     }
+
+
+def load_identity_config(sec, path, warnings):
+    """project.toml [identity] → dict or None. The project names the endpoints and the field paths
+    (dotted, e.g. "realm_access.roles"); the skill holds no project facts.
+
+      source        endpoint with the permissions ("/userinfo")                      required
+      permissions   field path of the permissions list in that answer                required
+      login         field path of the account's login name (fills {login})            optional
+      roles_source  endpoint with the role names, may hold {login}                    optional (default: source)
+      roles         field path of the role list (in roles_source, else in source)     optional
+      auth          "auto" (default: plain fetch, bearer token on 401/403) | "cookie" | "bearer"
+      token         where the page keeps the bearer token: localStorage.<key> | sessionStorage.<key>
+                    (default localStorage.access_token); read inside the page, never printed
+    """
+    if sec is None:
+        return None
+    fix_in = f"fix [identity] in {path}"
+    if not isinstance(sec, dict):
+        raise ContextError("BAD_CONFIG", "project.toml [identity] must be a table", fix_in)
+
+    def endpoint(key, required):
+        v = sec.get(key)
+        if v is None and not required:
+            return None
+        if not isinstance(v, str) or not re.match(r"^(/|https?://)", v):
+            raise ContextError("BAD_CONFIG", f"project.toml [identity] `{key}` must be an endpoint path (\"/userinfo\")",
+                               f'set [identity] {key} = "/…" in {path}')
+        return v
+
+    def fieldpath(key, required):
+        v = sec.get(key)
+        if v is None and not required:
+            return None
+        if not isinstance(v, str) or not v.strip():
+            raise ContextError("BAD_CONFIG", f"project.toml [identity] `{key}` must be a field path (dotted)",
+                               f'set [identity] {key} = "<field>" in {path}')
+        return v.strip()
+
+    cfg = {"source": endpoint("source", True), "permissions": fieldpath("permissions", True),
+           "login": fieldpath("login", False), "roles_source": endpoint("roles_source", False),
+           "roles": fieldpath("roles", False), "auth": sec.get("auth", "auto"),
+           "token": sec.get("token", "localStorage.access_token")}
+    if cfg["auth"] not in ("auto", "cookie", "bearer"):
+        raise ContextError("BAD_CONFIG", 'project.toml [identity] `auth` must be "auto", "cookie" or "bearer"', fix_in)
+    if not isinstance(cfg["token"], str) or not re.match(r"^(localStorage|sessionStorage)\.\S+$", cfg["token"]):
+        raise ContextError("BAD_CONFIG", "project.toml [identity] `token` must be localStorage.<key> or sessionStorage.<key>",
+                           fix_in)
+    if cfg["roles_source"] and not cfg["roles"]:
+        raise ContextError("BAD_CONFIG", "project.toml [identity] `roles_source` needs `roles` (the field path)",
+                           f'set [identity] roles = "roles" in {path}')
+    if "{login}" in (cfg["roles_source"] or "") and not cfg["login"]:
+        raise ContextError("BAD_CONFIG", "project.toml [identity] `roles_source` uses {login}, but `login` is not set",
+                           f'set [identity] login = "<field with the login name in {cfg["source"]}>" in {path}')
+    warnings += [f"project.toml [identity]: unknown key '{k}'" for k in sec if k not in IDENTITY_KEYS]
+    return cfg
+
+
+# ---------------------------------------------------------------- identity cache (D37)
+
+
+def identity_cache_path(tb_dir, server, actor):
+    return Path(tb_dir) / ".temp" / "identity" / f"{server}.{actor}.json"
+
+
+def read_cached_identity(tb_dir, server, actor):
+    """The last live identity login.py read for server + actor, or None."""
+    try:
+        data = json.loads(identity_cache_path(tb_dir, server, actor).read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("permissions"), list):
+        return None
+    out = {"permissions": data["permissions"]}
+    if isinstance(data.get("roles"), list):
+        out["roles"] = data["roles"]
+    out["read_at"] = data.get("read_at")
+    return out
+
+
+def write_cached_identity(tb_dir, server, actor, identity, read_at):
+    path = identity_cache_path(tb_dir, server, actor)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rec = {"server": server, "actor": actor, "read_at": read_at, **identity}
+    path.write_text(json.dumps(rec, indent=1) + "\n")
+    return path
 
 
 def load_servers(project_id):
@@ -236,6 +332,7 @@ def context(start=None, target=None, url=None):
         "login": {k: v for k, v in project["login"].items() if v},
         "profiles": project["profiles"],
         "local": project["local"],
+        "identity": project["identity"],
         "test_data": "test-data.md" if (tb / "test-data.md").is_file() else None,
         "servers": {n: {k: v for k, v in s.items() if not k.startswith("_")} for n, s in servers.items()},
         "warnings": project["_warnings"] + [f"servers.toml [{n}]: unknown key '{k}'"
@@ -244,6 +341,11 @@ def context(start=None, target=None, url=None):
     if target:
         name, s = resolve_target(servers, target, project["id"])
         out["target"] = {"name": name, **{k: v for k, v in s.items() if not k.startswith("_")}}
+        if project["identity"]:
+            cache_dir = identity_cache_path(tb, name, "x").parent
+            actors = set(s["actors"]) | {f.name[len(name) + 1:-5] for f in cache_dir.glob(f"{name}.*.json")}
+            cached = {a: read_cached_identity(tb, name, a) for a in sorted(actors)}
+            out["target"]["identity"] = {a: v for a, v in cached.items() if v}
     if url:
         hit = app_for_url(project, url)
         out["app"] = {"name": hit[0], **hit[1]} if hit else None

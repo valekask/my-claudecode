@@ -13,6 +13,10 @@ Shape:
     "scenarios": [                                 required, at least one
       { "id": "S1", "title": "…", "actor": "admin", "route": "/users",
         "covers": ["AC-1"],                        optional
+        "role": "admin",                           optional: the product role the scenario is written for
+                                                   (a role of the app-map's Roles table, D37)
+        "permissions": {"PERM_USER_INVITE": true}, optional: the permissions the expected result depends
+                                                   on; true = the role has it, false = it does not
         "steps": ["Open Admin → Users."],          required, at least one
         "expected": "…",                           required
         "target": "dev3", "profiles": [] }         optional: a cross-server scenario
@@ -22,7 +26,9 @@ Shape:
 Unknown keys are errors (the builder is the only writer; a typo must not pass).
 
 --context: also check, from the current dir, that each target is a server in servers.toml and
-each actor is listed under [<server>.actors] (warnings only; needs the drive-browser skill).
+each actor is listed under [<server>.actors], and — for a scenario with `permissions`, when the project
+has [identity] — that the actor's cached live permissions match them (warnings only; needs the
+drive-browser skill; the cache is written by drive-browser's login.py).
 
 Prints `OK <file>: <n> scenarios, <m> declined` or one `ERROR <where>: <what>` line per problem,
 plus `WARN …` lines. Exit 0 = valid, 1 = invalid, 2 = cannot read the file.
@@ -37,7 +43,8 @@ from pathlib import Path
 TOP_REQ = {"format", "id", "target", "scenarios"}
 TOP_OPT = {"source", "profiles", "declined_ac"}
 SC_REQ = {"id", "title", "actor", "route", "steps", "expected"}
-SC_OPT = {"covers", "target", "profiles"}
+SC_OPT = {"covers", "target", "profiles", "role", "permissions"}
+PERM_RE = re.compile(r"^\S+$")
 DECL_KEYS = {"id", "reason"}
 
 
@@ -88,7 +95,7 @@ def validate(doc):
             errs.append(f"{w}.{k}: missing")
         for k in sorted(s.keys() - SC_REQ - SC_OPT):
             errs.append(f"{w}.{k}: unknown key")
-        for k in ("id", "title", "actor", "expected", "target"):
+        for k in ("id", "title", "actor", "expected", "target", "role"):
             if k in s and not is_text(s[k]):
                 errs.append(f"{w}.{k}: must be a non-empty string")
         if "route" in s:
@@ -102,6 +109,11 @@ def validate(doc):
                 errs.append(f"{w}.covers: must be a list of strings")
             else:
                 covered.update(s["covers"])
+        if "permissions" in s:
+            perms = s["permissions"]
+            if not (isinstance(perms, dict) and perms and all(isinstance(k, str) and PERM_RE.match(k)
+                                                               and isinstance(v, bool) for k, v in perms.items())):
+                errs.append(f'{w}.permissions: must be a non-empty object {{"PERM_X": true|false}}')
         if "profiles" in s:
             if not is_text_list(s["profiles"]):
                 errs.append(f"{w}.profiles: must be a list of strings")
@@ -148,11 +160,11 @@ def context_warnings(doc, start=None):
     if ctx["mode"] != "project":
         return ["--context: legacy project (no project.toml); servers and actors not checked"]
     out = []
-    pairs = [(doc.get("target"), s.get("actor"), s.get("id")) for s in doc.get("scenarios") or []
-             if isinstance(s, dict) and "target" not in s]
-    pairs += [(s.get("target"), s.get("actor"), s.get("id")) for s in doc.get("scenarios") or []
-              if isinstance(s, dict) and "target" in s]
-    for target, actor, sid in pairs:
+    scs = [s for s in doc.get("scenarios") or [] if isinstance(s, dict)]
+    pairs = [(s.get("target") or doc.get("target"), s) for s in scs if "target" not in s]
+    pairs += [(s.get("target"), s) for s in scs if "target" in s]
+    for target, s in pairs:
+        actor, sid = s.get("actor"), s.get("id")
         if not is_text(target):
             continue
         try:
@@ -163,7 +175,27 @@ def context_warnings(doc, start=None):
         if srv["actors"] and actor not in srv["actors"]:
             out.append(f"{sid}: actor '{actor}' is not listed under [{name}.actors] "
                        f"(known: {', '.join(sorted(srv['actors']))})")
+        out += permission_warnings(s, ctx, name)
     return list(dict.fromkeys(out))
+
+
+def permission_warnings(s, ctx, server):
+    """A scenario's `permissions` vs the actor's cached live permissions (D37)."""
+    perms = s.get("permissions")
+    if not isinstance(perms, dict) or not ctx.get("identity"):
+        return []
+    import tbcontext as tbc
+    sid, actor = s.get("id"), s.get("actor")
+    live = tbc.read_cached_identity(ctx["dir"], server, actor)
+    if live is None:
+        return [f"{sid}: no live permissions cached for {server}.{actor}; run drive-browser login.py "
+                f"{ctx['id']}-{server}-{actor} --server {server} --actor {actor} to read them"]
+    have = set(live["permissions"])
+    wrong = [f"{p} {'missing' if want else 'present'}" for p, want in sorted(perms.items()) if (p in have) != want]
+    if not wrong:
+        return []
+    return [f"{sid}: actor '{actor}' on {server} does not cover the scenario live ({', '.join(wrong)}; "
+            f"read {live.get('read_at')}) — pick another actor or decline the AC"]
 
 
 def main(argv=None):

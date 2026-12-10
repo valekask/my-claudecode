@@ -14,11 +14,13 @@ file before the run (D5): scenarios are cheap to fix on paper and expensive in a
 
 ## Boundary (defend it)
 
-- **Write the scenario file only.** No browser, no login, no run, no verdict, no code
-  changes, no tracker writes.
+- **Write the scenario file only.** No browser, no run, no verdict, no code changes, no
+  tracker writes. One exception: `drive-browser`'s `login.py` to read an actor's live
+  permissions when none are cached (it opens only the start route).
 - **No project facts in this skill.** Routes, roles, sandbox rules and test data come from
   the project's `.test-browser/`; servers and actors from `servers.toml`.
-- **Never read `credentials.toml`.** Actors come from `servers.toml [<server>.actors]`.
+- **Never read `credentials.toml`.** Actors come from `servers.toml [<server>.actors]`. An actor
+  is an account name; what it can do is read live (D37).
 
 ## Inputs
 
@@ -33,11 +35,19 @@ file before the run (D5): scenarios are cheap to fix on paper and expensive in a
 ## Context to read
 
 1. `~/.claude/skills/drive-browser/scripts/tbcontext.py --target <hint>` — one JSON with the
-   project id, apps → app-maps, `[profiles]`, every server (origin, `writes`, `login`,
-   actors). On a stop code, report it with its fix line and stop (D9).
-2. The **app-map** of each app the AC touch: routes, load landmarks, the Profiles table,
-   sandbox and write rules, "Roles and permissions", cross-app lines, the file → route table.
-3. `test-data.md` — **only** when a scenario needs data (D13): its *Rules*, *Find* catalog,
+   project id, apps → app-maps, `[profiles]`, `identity` (the project's `[identity]`, or null),
+   every server (origin, `writes`, `login`, actors), and `target.identity`: the cached **live
+   permissions** (and roles) per actor. On a stop code, report it with its fix line and stop (D9).
+2. **Live permissions** (when `identity` is not null): for each actor you may pick that has no
+   entry in `target.identity`, read it once:
+   `drive-browser/scripts/login.py <id>-<server>-<actor> --server <t> --actor <actor> --json`
+   → its `identity` (also cached). A login stop or `permissions: null` → name it in your
+   summary ("live permissions of <actor> unknown") and pick by the Roles table only.
+3. The **app-map** of each app the AC touch: routes, load landmarks, the Profiles table, the
+   **Roles** table (role → usual permissions → what the user sees), the **Permissions** table
+   (`PERM_*` → pages and actions it unlocks), sandbox and write rules, cross-app lines, the
+   file → route table.
+4. `test-data.md` — **only** when a scenario needs data (D13): its *Rules*, *Find* catalog,
    *Create* recipes, *Naming and cleanup*.
 
 ## Build the scenarios
@@ -48,10 +58,15 @@ file before the run (D5): scenarios are cheap to fix on paper and expensive in a
    selectors unless the app-map names them.
 2. **Every scenario cites the AC it covers** (`covers`). One AC may need several scenarios;
    one scenario may cover several AC.
-3. **Actor per scenario** (D36): read the target's actors (role in words) and the app-map's
-   *Roles and permissions*; pick the actor whose role can do the steps. A negative check
-   ("a viewer cannot see X") uses the weaker actor. No suitable actor → decline the AC with
-   "needs an actor with role <role> on <server>".
+3. **Role and actor per scenario** (D36, D37). Write the scenario in **role terms**: `role` = a
+   role of the app-map's Roles table, `expected` = what that role sees ("an admin sees …").
+   Set `permissions` to the `PERM_*` the expected result depends on (Permissions table):
+   `true` = the role has it, `false` = it does not (a negative check, "a viewer cannot see X").
+   Then pick an **actor whose live permissions cover the scenario**: every `true` permission is
+   in its live set, every `false` one is not. Do not trust the actor's name or its
+   `servers.toml` description. No actor covers it → decline the AC with "needs an actor with
+   <PERM_…> (role <role>) on <server>". Live permissions unknown → pick by the Roles table and
+   say so in your summary.
 4. **Follow cross-app effects.** Where the app-map says an action has an effect in another app,
    add a scenario under the **same AC** that checks the other side (title suffix
    `(cross-app)`). Never invent an AC. A cross-app surface that no AC relates to: name it in
@@ -95,8 +110,9 @@ page) → scenarios for the changed routes' success criteria and the obvious reg
   "scenarios": [
     { "id": "S1", "title": "Invite users button is shown on embedded",
       "actor": "admin", "route": "/users", "covers": ["AC-1"],
+      "role": "admin", "permissions": { "PERM_USER_INVITE": true },
       "steps": ["Open Admin → Users."],
-      "expected": "The \"Invite users\" button is shown." }
+      "expected": "An admin sees the \"Invite users\" button." }
   ],
   "declined_ac": [ { "id": "AC-4", "reason": "needs email" } ]
 }
@@ -104,7 +120,11 @@ page) → scenarios for the changed routes' success criteria and the obvious reg
 
 - `target`: a `servers.toml` name (or a URL). The runner's `--target` overrides it.
 - `actor`: the account key — `admin` on `dev1` → `[dev1.admin]`.
-- `covers`, `profiles`, `source`, `declined_ac`, per-scenario `target` / `profiles`: optional.
+- `role`: the Roles-table role the scenario is written for; `permissions`: `{"PERM_X": true|false}`,
+  the permissions the expected result depends on. The runner compares them with the actor's live
+  permissions and judges by the live ones (D37).
+- `covers`, `profiles`, `source`, `declined_ac`, `role`, `permissions`, per-scenario `target` /
+  `profiles`: optional.
 - Ids `S1`, `S2`, … in order. Unknown keys are invalid.
 
 Then validate — fix every `ERROR` and re-run until `OK`:
@@ -113,12 +133,15 @@ Then validate — fix every `ERROR` and re-run until `OK`:
 ~/.claude/skills/smoke-test-builder/scripts/validate-scenarios.py <file> --context
 ```
 
-`--context` warns when a target is not in `servers.toml` or an actor is not listed under
-`[<server>.actors]`. Resolve each warning or name it in your summary.
+`--context` warns when a target is not in `servers.toml`, an actor is not listed under
+`[<server>.actors]`, or (project with `[identity]`) an actor's cached live permissions do not
+cover a scenario's `permissions` or are not cached. Resolve each warning or name it in your
+summary.
 
 ## Finish
 
-Report: the file path, `N scenarios, M declined`, the target and actors, the declined AC
+Report: the file path, `N scenarios, M declined`, the target and actors (with "live permissions
+unknown" where so), the declined AC
 with reasons, any uncovered cross-app surface, and the validator line. Then stop — the
 person (or the caller) reviews the file, then runs `smoke-test-runner`. Re-running the
 builder rewrites the file; the runner never edits it.

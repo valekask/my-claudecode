@@ -27,6 +27,14 @@ LOGGED_IN resets the count, so the limit stops repeated wrong-password submits (
 never blocks routine logins. `--reset-attempts` clears the count — only after a person fixed the
 credentials.
 
+Identity (D37): after REUSED / LOGGED_IN, when project.toml has [identity], the account's live
+permissions (and roles, when [identity] roles is set — from roles_source, which may hold {login}) are
+read through the logged-in session: a fetch inside the page, with the page's bearer token
+([identity] auth/token) when the API asks for it. No credential is used; the token and the login name
+stay in the page; only the two lists leave it. They are printed (`identity: …` line, or `identity` in
+--json) and cached in <.test-browser>/.temp/identity/<server>.<actor>.json for smoke-test-builder.
+An unreadable identity is a note (`identity.error`), never a stop.
+
 Prints one line `<STATUS>  session=… server=… actor=… host=… <detail>`, plus `fix: …` on a stop.
   REUSED | LOGGED_IN                            exit 0
   REFUSED | LOGIN_FAILED | MANUAL_NEEDED |
@@ -300,6 +308,104 @@ FILL_JS = r"""async page => {
 }"""
 
 
+# Runs inside the page. Only the permission / role lists leave it: the token, the login name and the
+# rest of the answers (e-mail, ids) stay in the page. %(cfg)s is the [identity] config as a JSON literal.
+IDENTITY_JS = r"""async page => {
+  const C = %(cfg)s;
+  const r = await page.evaluate(async C => {
+    const get = (o, path) => path.split('.').reduce((a, k) => (a && typeof a === 'object') ? a[k] : undefined, o);
+    const norm = v => {
+      if (typeof v === 'string') v = v.split(/[,\s]+/);
+      if (!Array.isArray(v)) return null;
+      return v.map(x => typeof x === 'string' ? x
+        : (x && typeof x === 'object' ? (x.authority || x.name || x.code || x.id) : null))
+        .filter(x => typeof x === 'string' && x);
+    };
+    let token = null;
+    const readToken = () => {
+      const dot = C.token.indexOf('.');
+      const area = C.token.slice(0, dot) === 'sessionStorage' ? sessionStorage : localStorage;
+      let v = area.getItem(C.token.slice(dot + 1)) || '';
+      try { const j = JSON.parse(v); if (typeof j === 'string') v = j; } catch (e) {}
+      return v;
+    };
+    const call = async (url, bearer) => {
+      const h = { Accept: 'application/json' };
+      if (bearer) h.Authorization = 'Bearer ' + bearer;
+      const res = await fetch(url, { credentials: 'include', headers: h });
+      let body = null;
+      try { body = await res.json(); } catch (e) {}
+      return { status: res.status, body };
+    };
+    const fetchJson = async url => {
+      if (C.auth !== 'bearer') {
+        const a = await call(url, null);
+        if (C.auth === 'cookie' || (a.status !== 401 && a.status !== 403)) return a;
+      }
+      if (token === null) token = readToken();
+      if (!token) return { status: 'no token at ' + C.token, body: null };
+      return call(url, token);
+    };
+    const why = (src, a) => `${src}: ${typeof a.status === 'number' ? 'HTTP ' + a.status : a.status}`;
+    let a;
+    try { a = await fetchJson(C.source); } catch (e) { return { ok: false, why: `${C.source}: ${String(e).slice(0, 120)}` }; }
+    if (a.status !== 200 || !a.body) return { ok: false, why: why(C.source, a) };
+    const out = { ok: true, permissions: norm(get(a.body, C.permissions)) };
+    if (!out.permissions) return { ok: false, why: `${C.source}: no list at '${C.permissions}'` };
+    if (!C.roles) return out;
+    let body = a.body;
+    if (C.roles_source) {
+      let src = C.roles_source;
+      if (src.includes('{login}')) {
+        const login = C.login ? get(a.body, C.login) : null;
+        if (typeof login !== 'string' || !login) { out.roles_error = `${C.source}: no login at '${C.login}'`; return out; }
+        src = src.split('{login}').join(encodeURIComponent(login));
+      }
+      let b;
+      try { b = await fetchJson(src); } catch (e) { b = { status: String(e).slice(0, 120), body: null }; }
+      if (b.status !== 200 || !b.body) { out.roles_error = why(C.roles_source, b); return out; }
+      body = b.body;
+    }
+    out.roles = norm(get(body, C.roles));
+    if (!out.roles) out.roles_error = `${C.roles_source || C.source}: no list at '${C.roles}'`;
+    return out;
+  }, C);
+  return JSON.stringify(r);
+}"""
+
+
+def read_identity(browser, cfg):
+    """Live permissions (+ roles) of the logged-in account, read in the page (D37). Not a gate.
+    → {"permissions": [...], "roles"?: [...], "error"?: "roles not read: …"}
+      or {"permissions": None, "error": "…"}"""
+    keys = ("source", "permissions", "login", "roles_source", "roles", "auth", "token")
+    r = browser.run_code(IDENTITY_JS % {"cfg": json.dumps({k: cfg.get(k) for k in keys})})
+    if not r.get("ok"):
+        why = r.get("why") or r.get("error") or "no answer"
+        return {"permissions": None, "error": f"live permissions not read: {why}"[:300]}
+    out = {"permissions": sorted(set(r.get("permissions") or []))}
+    if cfg.get("roles"):
+        if isinstance(r.get("roles"), list):
+            out["roles"] = sorted(set(r["roles"]))
+        else:
+            out["error"] = f"roles not read: {r.get('roles_error') or 'no answer'}"[:300]
+    return out
+
+
+def add_identity(p, browser):
+    """Read the identity after a success (project mode with [identity]); cache it for the builder."""
+    if p["mode"] != "project" or not p.get("identity"):
+        return
+    ident = read_identity(browser, p["identity"])
+    p["identity_live"] = ident
+    if ident.get("permissions") is not None:
+        read_at = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        try:
+            tbc.write_cached_identity(p["tb"], p["server"], p["actor"], ident, read_at)
+        except OSError:
+            pass
+
+
 class Login:
     def __init__(self, browser, start_url, ready=None, sel=None, settle_s=10, ready_s=8):
         self.b, self.start, self.ready = browser, start_url, ready
@@ -404,6 +510,7 @@ def plan(args):
                 "actor": args.actor, "manual": t["login"] == "manual", "start": start,
                 "ready": login_cfg.get("ready"),
                 "sel": {k: login_cfg.get(k) for k in ("user", "pass", "submit")},
+                "identity": ctx.get("identity"),
                 "account": f"{t['name']}.{args.actor}"}
     url = args.url or os.environ.get("TEST_BROWSER_BASE_URL")
     if not url:
@@ -463,10 +570,12 @@ def run(args):
     login = Login(browser, p["start"], ready=p["ready"], sel=p["sel"])
     if p["manual"]:
         status, st, note = manual_login(p, browser, login, args.manual_wait)
+        add_identity(p, browser)
         return status, p, st, note
 
     kind, st = login.check_session()
     if kind == "in":
+        add_identity(p, browser)
         return "REUSED", p, st, ""
     if kind == "unreachable":
         raise Stop("UNREACHABLE", f"the browser could not open {p['start']}",
@@ -501,7 +610,9 @@ def run(args):
         kind = login.classify(st)
     if kind == "in":
         count_attempt(state, run_id, p["account"], reset=True)
-        return "LOGGED_IN", p, login.open_start(st), f"(attempt {n}/{MAX_ATTEMPTS})"
+        st = login.open_start(st)
+        add_identity(p, browser)
+        return "LOGGED_IN", p, st, f"(attempt {n}/{MAX_ATTEMPTS})"
     if kind == "form":
         err = r.get("error") or "the password field is still shown"
         raise Stop("REFUSED", f"login refused: {err} (attempt {n}/{MAX_ATTEMPTS})",
@@ -516,6 +627,9 @@ def emit(status, p, st, note, fix, as_json, session):
     rec = {"status": status, "session": session,
            "server": p.get("server") if p else None, "actor": p.get("actor") if p else None,
            "host": host, "message": note or None, "fix": fix}
+    ident = (p or {}).get("identity_live")
+    if ident is not None:
+        rec["identity"] = ident
     if as_json:
         print(json.dumps(rec))
     else:
@@ -529,6 +643,14 @@ def emit(status, p, st, note, fix, as_json, session):
         if note:
             parts.append(note)
         print("  ".join(parts))
+        if ident is not None:
+            if ident.get("permissions") is None:
+                print(f"identity: not read — {ident.get('error')}")
+            else:
+                line = "identity: permissions=" + (",".join(ident["permissions"]) or "(none)")
+                if "roles" in ident:
+                    line += " roles=" + (",".join(ident["roles"]) or "(none)")
+                print(line)
         if fix:
             print(f"fix: {fix}")
 

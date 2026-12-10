@@ -179,6 +179,65 @@ class SecretHandlingTest(unittest.TestCase):
         self.assertIn("error", login._parse_result("Error: boom"))
 
 
+class IdentityTest(unittest.TestCase):
+    CFG = {"source": "/userinfo/", "permissions": "permissions", "login": "username",
+           "roles_source": "/rest/settings/application/{login}", "roles": "roles",
+           "auth": "auto", "token": "localStorage.access_token"}
+
+    def browser(self, answer):
+        seen = {}
+
+        class FakeBrowser(login.Browser):
+            def pc(self, *args, timeout=60):
+                seen["argv"] = args
+                return 0, json.dumps(json.dumps(answer))
+        return FakeBrowser("s"), seen
+
+    def test_lists_are_sorted_and_unique_and_config_goes_into_the_code(self):
+        b, seen = self.browser({"ok": True, "permissions": ["PERM_B", "PERM_A", "PERM_B"], "roles": ["R2", "R1"]})
+        self.assertEqual(login.read_identity(b, self.CFG), {"permissions": ["PERM_A", "PERM_B"], "roles": ["R1", "R2"]})
+        self.assertEqual(seen["argv"][0], "run-code")
+        self.assertIn('"roles_source": "/rest/settings/application/{login}"', seen["argv"][1])
+
+    def test_roles_error_keeps_the_permissions(self):
+        b, _ = self.browser({"ok": True, "permissions": ["P"], "roles_error": "/rest/settings/application/{login}: HTTP 403"})
+        self.assertEqual(login.read_identity(b, self.CFG),
+                         {"permissions": ["P"], "error": "roles not read: /rest/settings/application/{login}: HTTP 403"})
+
+    def test_no_roles_configured_means_no_roles_key(self):
+        b, _ = self.browser({"ok": True, "permissions": ["P"]})
+        self.assertEqual(login.read_identity(b, {**self.CFG, "roles": None, "roles_source": None}), {"permissions": ["P"]})
+
+    def test_unreadable_is_a_note(self):
+        b, _ = self.browser({"ok": False, "why": "/userinfo/: HTTP 401"})
+        self.assertEqual(login.read_identity(b, self.CFG),
+                         {"permissions": None, "error": "live permissions not read: /userinfo/: HTTP 401"})
+
+    def test_add_identity_caches_only_a_success(self):
+        with tmpdir() as d:
+            tb = Path(d) / ".test-browser"
+            p = {"mode": "project", "identity": self.CFG, "tb": tb, "server": "dev1", "actor": "admin"}
+            b, _ = self.browser({"ok": False, "why": "x"})
+            login.add_identity(p, b)
+            self.assertFalse((tb / ".temp/identity/dev1.admin.json").exists())
+            b, _ = self.browser({"ok": True, "permissions": ["P"], "roles": []})
+            login.add_identity(p, b)
+            cached = json.loads((tb / ".temp/identity/dev1.admin.json").read_text())
+        self.assertEqual((cached["permissions"], cached["roles"]), (["P"], []))
+        self.assertTrue(cached["read_at"].endswith("Z"))
+
+    def test_emit_prints_the_identity(self):
+        p = {"server": "dev1", "actor": "admin", "identity_live": {"permissions": ["A", "B"], "roles": ["R"]}}
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            login.emit("REUSED", p, None, "", None, False, "s")
+        self.assertIn("identity: permissions=A,B roles=R", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            login.emit("REUSED", {**p, "identity_live": {"permissions": None, "error": "boom"}}, None, "", None, True, "s")
+        self.assertEqual(json.loads(buf.getvalue())["identity"], {"permissions": None, "error": "boom"})
+
+
 class ClassifyTest(unittest.TestCase):
     def setUp(self):
         self.lg = login.Login(login.Browser("s"), "https://app.test/app")

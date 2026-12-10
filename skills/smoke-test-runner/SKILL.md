@@ -95,6 +95,11 @@ Record each outcome in `auth` (`{"admin": "LOGGED_IN"}`). Anything but `REUSED` 
 others → `LOGIN_FAILED`) and go to step 7. Do not call `login.py` again for that account
 in this run (the script allows 2 submits anyway).
 
+**Identity (D37):** when the project has `[identity]` (`tbcontext.py` → `identity` not null),
+each login record carries `identity`. Record it per actor in `environment.identity.<actor>`
+(`{"permissions": [...], "roles": [...]}`; `roles` only when the project names them). Not read
+(`permissions: null` + `error`) → record it as is and go on; it is never a stop.
+
 **Profiles:** when the file has `profiles` and preflight could not read them
 (`profiles_live` null), read them in the session (`drive-browser` → Preflight). Record
 `environment.profiles` and `environment.profiles_expected`. An expected profile that is not
@@ -109,6 +114,15 @@ In the actor's session, through `drive-browser`:
   you tested — **without** a query string that carries a code, a token or a state.
 - Do the `steps`; a selector the app-map does not have is resolved live and noted in
   `live_fallbacks` (never rewrite the app-map).
+- **Role vs live permissions** (a scenario with `role`, when the actor's identity was read):
+  compare the actor's live permissions with the **usual set** of that role (app-map *Roles*
+  table) — only the permissions that matter for this scenario (its `permissions`, or the ones
+  the *Permissions* table ties to its pages and actions). They differ → set `role_note` (one
+  line: role, the permission, usual vs live) and **judge by the live permissions**: the screen
+  must show what the live permissions unlock (*Permissions* table), not what the role usually
+  sees. When that flips the scenario's check (the actor cannot do what the AC needs), add
+  "AC not proven with this actor" to the note. Never fail the app for an account's
+  non-standard permissions.
 - Compare what you see with `expected`. Set `status` and `actual` (what the screen shows,
   in one or two sentences):
 
@@ -192,7 +206,8 @@ Verdict: `blocked` when preflight stopped; else `fail` when any scenario fails; 
   "summary": "fail — 14 pass, 2 fail, 1 blocked, 3 skipped",
   "preflight": { "status": "OK", "message": null, "fix": null },
   "target": { "name": "dev1", "origin": "https://dev1.example.com" },
-  "environment": { "profiles": ["…"], "profiles_expected": ["…"], "build": "main.3f9c2a.js" },
+  "environment": { "profiles": ["…"], "profiles_expected": ["…"], "build": "main.3f9c2a.js",
+                   "identity": { "admin": { "permissions": ["PERM_…"], "roles": ["ROLE_…"] } } },
   "auth": { "admin": "LOGGED_IN", "user": "REUSED" },
   "evidence_level": "fail",
   "counts": { "pass": 14, "fail": 2, "blocked": 1, "skipped": 3, "known": 0 },
@@ -206,7 +221,10 @@ Verdict: `blocked` when preflight stopped; else `fail` when any scenario fails; 
       "evidence": [ { "file": "assets/smoke/S4-reload-loop.png",
                       "region": { "selector": "body", "box": null }, "caption": "Page keeps reloading" } ] },
     { "id": "S9", "title": "…", "actor": "admin", "status": "skipped",
-      "reason": "needs a delete — asked, not confirmed (D18)" }
+      "reason": "needs a delete — asked, not confirmed (D18)" },
+    { "id": "S10", "title": "…", "actor": "admin", "role": "admin",
+      "permissions": { "PERM_USER_INVITE": true }, "status": "pass", "expected": "…", "actual": "…",
+      "role_note": "role admin usually has PERM_USER_INVITE; admin on dev1 lacks it live — judged by the permissions (button hidden); AC-1 not proven with this actor" }
   ],
   "declined_ac": [ { "id": "AC-4", "reason": "needs email" } ],
   "created": [ { "what": "user", "name": "agent-u-20261210a", "url": "https://dev1.example.com/users" } ],
@@ -223,6 +241,9 @@ Verdict: `blocked` when preflight stopped; else `fail` when any scenario fails; 
   `fix` line.
 - `declined_ac` is the scenario file's list, copied unchanged.
 - `environment.build`: only when the project says how to read it.
+- `environment.identity`, scenario `role` / `permissions` (copied by `init`) and `role_note`:
+  optional (D37); the format stays 1. `finalize` warns when a scenario's `permissions` differ
+  from its actor's live permissions and it has no `role_note`.
 - Callers may add top-level keys (for example `tree`); consumers ignore unknown keys.
 
 ## Rules
@@ -231,6 +252,7 @@ Verdict: `blocked` when preflight stopped; else `fail` when any scenario fails; 
 - Follow the D18 safety rule; log everything you create.
 - Never type, print or read a password; only `login.py` logs in.
 - Every `fail` / `blocked` has a `failure` object; every `blocked` / `skipped` has a `reason`.
+- Judge by the live permissions, not by the actor name or the role (D37); note every difference.
 - `result.py finalize` must print `OK` before you report.
 - **Autonomous until unsure.** Run the whole set without prompting; stop only on a stop code,
   a D18 question, or a real ambiguity.
