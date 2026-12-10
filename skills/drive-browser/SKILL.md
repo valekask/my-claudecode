@@ -1,195 +1,281 @@
 ---
 name: drive-browser
-description: Drive a real web app in a browser — open pages, read the accessibility tree, click/fill/select, capture screenshots + console, reusing a persistent authenticated session to minimise logins. The mechanical primitive for browser interaction; it carries no scenarios, no verdict, and no git/diff knowledge. App context (base URL, credentials, login selectors, app-map) comes from the project's `.test-browser/` dir. Reused by `smoke-test` (scenario verification), `discover` (current behaviour) and `review-evidence` (reproducing findings). Use when you need to operate a running app in a browser, or as the driving layer another skill calls.
+description: Drive a real web app in a browser — open pages, read the accessibility tree, click/fill/select, capture screenshots + console, reusing a persistent authenticated session per server + actor to minimise logins. The mechanical primitive for browser interaction; it carries no scenarios, no verdict, and no git/diff knowledge. Project facts come from the project's `.test-browser/` dir (project.toml, app-maps); servers and per-server credentials come from `~/.config/test-browser/<project-id>/`. Runs the preflight and the login (`login.py` — the agent never sees a password). Reused by `smoke-test-runner` (scenario verification), `discover` (current behaviour) and `review-evidence` (reproducing findings). Use when you need to operate a running app in a browser, or as the driving layer another skill calls.
 ---
 
 # Drive-browser
 
 The **browser-driving primitive**: it knows *how to operate a running web app* —
-navigate, observe the DOM/accessibility tree, interact, capture evidence, and hold
-one authenticated session so repeated runs don't re-login. It is **context-driven,
-not app-coded**: everything specific to the target app (URL, credentials, login
-form, UI map) lives in the project's **`.test-browser/` dir**, which this skill
-discovers and reads.
+preflight, log in, navigate, observe the DOM/accessibility tree, interact, capture
+evidence — and keeps one authenticated session per server + actor so repeated runs
+don't re-login. It is **context-driven, not app-coded**: everything specific to a
+project lives in the project's `.test-browser/` dir and in the user-level files.
 
-It deliberately does **one** thing — drive and observe. It does **not** own test
-scenarios, a pass/fail verdict, diff scoping, or any code changes. Those belong to
-its callers: **`smoke-test`** (verify specific scenarios → verdict), **`discover`**
-(observe current behaviour, via its behaviour-checker subagent) and
-**`review-evidence`** (reproduce review findings). All reuse this skill for the
-actual browser work so the driving knowledge lives in exactly one place.
+It does **one** thing — drive and observe. It does **not** own test scenarios, a
+pass/fail verdict, diff scoping, or code changes. Those belong to its callers:
+**`smoke-test-runner`** (run a scenario file → result json), **`discover`** (observe
+current behaviour, via its behaviour-checker subagent) and **`review-evidence`**
+(reproduce review findings).
 
 **Announce at start:** "I'm using the drive-browser skill."
 
+Scripts live in this skill's `scripts/` dir (deployed: `~/.claude/skills/drive-browser/scripts/`).
+All are Python stdlib (3.11+) or bash. Each stop prints a reason code and **one `fix:` line**.
+
 ## Driver
 
-Browser automation is the **Playwright CLI** (`@playwright/cli`, the
-`playwright-cli` binary) — via Bash, no MCP. Works in any subagent context. Key
-commands: `open/goto/click/fill/type`, `snapshot` (accessibility tree → element
-refs like `@e1`), `console`, `requests`, `screenshot`, `-s=<session>` (persistent
-named sessions), `--json`/`--raw` (machine output).
+Browser automation is the **Playwright CLI** (`playwright-cli`) via Bash, no MCP. Key
+commands: `open/goto/click/fill/type`, `snapshot` (accessibility tree → refs like
+`e12`), `console`, `requests`, `screenshot`, `-s=<session>` (named sessions),
+`--raw` (result only, no snapshot section).
 
 **Selector preference:** ARIA **role + accessible name** first
-(`role=textbox[name="…"]`) — theme-proof and stable. Then `data-testid` if the app
-has them; then developer-authored semantic classes; structural CSS last. Avoid any
-framework-generated attributes / auto-ids (`_ngcontent-*`, `mat-*-N`,
-`cdk-overlay-*`) — they churn. On a snapshot, elements come back as `@e1`, `@e2`
-refs you pass to `click`/`fill`.
+(`role=textbox[name="…"]`) — theme-proof and stable. Then `data-testid`; then
+developer-authored semantic classes; structural CSS last. Avoid framework-generated
+attributes / auto-ids (`_ngcontent-*`, `mat-*-N`, `cdk-overlay-*`).
 
-## Context — the project's `.test-browser/` dir
+**`fill` is not secret-safe.** `playwright-cli fill` echoes its value on stdout, puts it in
+`ps`, and later snapshots (`.playwright-cli/page-*.yml`, `snapshot` output) show a filled
+password field's value. So **never fill a password with `fill`** — only `login.py` enters
+passwords (through a short-lived 0600 `run-code` file, and it clears a refused field).
 
-Everything app-specific is read from **`<project>/.test-browser/`**. This skill
-carries none of it.
+## Context — three layers
+
+| Layer | Where | Holds | Who reads it |
+|---|---|---|---|
+| **project** (committed) | `<repo>/.test-browser/` | `project.toml`, app-maps, `test-data.md`, `README.md` | scripts read `project.toml`; agents read the rest |
+| **external** (not secret) | `~/.config/test-browser/<id>/servers.toml` | servers: `origin`, `writes`, `login = "manual"`, `[<server>.actors]` | scripts and agents |
+| **personal** (secret) | `~/.config/test-browser/<id>/credentials.toml` (chmod 600) | `[<server>.<actor>] login, password` | **`login.py` only** |
+
+`<id>` = `id` in `project.toml`.
 
 ```
-<project>/.test-browser/
-├── README.md      # committed — purpose + "create .env.local with your creds"
-├── app-map.md     # committed — the app's user-model: routes, chrome, selectors,
-│                  #   terminology, file→route table, default base URL, login selectors
-├── app-map-<app>.md  # optional, committed — the same for another app in this repo
-├── .env.local     # GIT-IGNORED — credentials only (+ optional base-URL override)
-└── .temp/         # GIT-IGNORED — throwaway run artifacts (screenshots, console, session)
+<repo>/.test-browser/
+├── README.md            # committed — the apps, how to open them, the setup step + empty templates
+├── project.toml         # committed — values scripts need; no secrets, no servers
+├── app-map.md           # committed — routes, selectors, load landmarks, Profiles table, sandbox + write rules, file → route
+├── app-map-<app>.md     # committed, optional — another app in this repo
+├── test-data.md         # committed, optional — loaded on demand only
+└── .temp/               # git-ignored — run output, login attempt counter
 ```
 
-- **Committed (team-shared):** `README.md`, `app-map.md`. The app-map holds all
-  **non-secret** config — including the **default base URL / origin**, the URL
-  grammar, and the **login-form selectors** — so a teammate who clones the repo
-  gets the whole "how to operate this app" model for free.
-- **Git-ignored (per user):** `.env.local` (**credentials only**) and `.temp/`
-  (outputs). The only local setup step is creating `.env.local` with your creds.
-- **Ignore rules live in the project's root `.gitignore`** (`.test-browser/.env.local`,
-  `.test-browser/.env.*.local`, `.test-browser/.temp/`) — not a nested `.gitignore`,
-  so the ignore policy sits where the repo's other ignores are.
+Root `.gitignore` of the project: `.test-browser/.temp/` and `.playwright-cli/`.
 
-### Discovery (with a fallback chain)
+`project.toml` (all sections but `id` optional):
 
-Resolve the dir by walking **up from the current dir to the git top-level**, taking
-the first `.test-browser/` found. Because a git **worktree** doesn't carry the
-git-ignored `.env.local` from its main tree, also fall back for the **env file**
-only, in order:
+```toml
+id = "fna-ui"                       # → ~/.config/test-browser/fna-ui/
 
-1. `<cwd-or-repo-root>/.test-browser/.env.local`
-2. the **main working tree's** `.test-browser/.env.local`
-   (`git -C <cwd> worktree list` → the first/main entry), then
-3. a user-level `~/.config/test-browser/<app>/.env.local` (the `<app>` id comes from
-   the app-map).
+[apps.platform]                     # which app-map for which URL (longest `match` wins)
+map = "app-map.md"
+match = "/"
+[apps.dashboard]
+map = "app-map-dashboard.md"
+match = "/ca2/"
 
-The committed `app-map.md` always travels with the checkout, so only the secrets
-need the fallback.
+[profiles]                          # where the live profiles are read (GET <origin><source>)
+source = "/rest/environment"
+field  = "profiles"
 
-### Missing or incomplete → scaffold or fail (don't guess)
+[login]
+start = "/workspaces"               # a PROTECTED route — opening it forces the login
+ready = 'role=button[name="User menu"]'   # visible only when logged in (recommended)
+# user = "…"  pass = "…"  submit = "…"     # only if the generic form fill fails
 
-- **No `.test-browser/` at all** → offer to **scaffold** it (see below); don't
-  invent a base URL or crawl blindly against an unknown app.
-- **Dir present but `.env.local` missing** (no creds resolvable via the chain) →
-  **stop** and say exactly what's missing and where to put it. Never proceed to a
-  login you can't complete.
-- **`app-map.md` present** → use it as the baseline (below).
+[local]                             # how to open the app on this machine
+serve = "npx nx serve fna-ui --port {port}"
+ready = "Compiled successfully"
+needs = "backend on http://localhost:8080"
+```
 
-### Cold scaffold (first run in a project)
+User level (templates for the person; never write `credentials.toml` yourself):
 
-When asked to set up `.test-browser/` for a project:
-1. Create the dir; add the **ignore rules to the project's root `.gitignore`**
-   (`.test-browser/.env.local`, `.test-browser/.env.*.local`, `.test-browser/.temp/`)
-   — not a nested `.gitignore`.
-2. Write a `.env.local` **template** (credentials var names, no values) and tell
-   the user to fill in credentials.
-3. Ask for (or confirm) the **default base URL / origin**, the **URL grammar**,
-   and the **app id** — these go in the committed `app-map.md`.
-4. **Crawl the seed routes** and distil an initial `app-map.md` (routes +
-   role/name selectors + a per-page load landmark + login selectors + a file→route
-   table stub).
-5. Write a short `README.md` (purpose, the one setup step, what's git-ignored).
+```toml
+# ~/.config/test-browser/<id>/servers.toml — no secrets; read-only unless writes = true
+[dev1]
+origin = "https://dev1.example.com"
+writes = true
+[dev1.actors]                       # actor = role in words; no secrets
+admin = "platform admin"
+[dev3]
+origin = "https://dev3.example.com"
+login = "manual"                    # a person logs in once in a headed window
+[local]
+origin = "http://localhost:4200"
 
-## Auth (reuse-or-login)
+# ~/.config/test-browser/<id>/credentials.toml — chmod 600; never shared
+[dev1.admin]
+login = "…"
+password = "…"
+```
 
-The auth guard reads its inputs from the **environment**. Credentials come from
-`.env.local`; the **base URL** and **login selectors** come from the committed
-`app-map.md` — so before calling the guard, **export the app-map's values** (the
-skill reads them from the map). Then:
+### Never open `credentials.toml`
+
+Do not read, cat, grep, copy or print `credentials.toml` or a legacy `.env.local`. Do not
+`source` them. Ask `login.py --check` whether a section exists. To change a credential,
+tell the person which section to edit.
+
+### Discovery
+
+Run `scripts/tbcontext.py` (optionally `--target <server|url>`, `--url <url>`) from the
+project dir. It walks up from the current dir to the git top-level for `.test-browser/`
+and prints one JSON object with the non-secret context: project id, apps and their maps,
+`[login]`, `[local]`, `[profiles]`, every server (origin, `writes`, `login`, actors), the
+resolved target, and warnings (unknown keys, missing map files).
+
+- **`project.toml` found** → project mode (above).
+- **No `project.toml`, but a legacy `.env.local`** → legacy mode (one user per project; ILO
+  until it moves). Chain: `.test-browser/.env.local`, then the **main working tree's**
+  `.test-browser/.env.local` (a worktree has no copy of the ignored file). `login.py` reads
+  it; the agent does not.
+- **Nothing** → `NO_PROJECT` — offer the cold scaffold; do not guess a base URL.
+
+## Preflight (first step of every run)
+
 ```sh
-set -a && . <resolved .env.local> && set +a          # TEST_BROWSER_USERNAME / _PASSWORD
-export TEST_BROWSER_BASE_URL="<default-origin from app-map, or an override>/<route>"
-export TEST_BROWSER_LOGIN_USER=… TEST_BROWSER_LOGIN_PASS=… TEST_BROWSER_LOGIN_SUBMIT=…  # from app-map
-scripts/auth.sh <session> "$TEST_BROWSER_BASE_URL"   # prints REUSED | LOGGED_IN | FAILED
+scripts/preflight.py --target <server|url> [--actors admin,user] [--profiles a,b] [--json]
 ```
-- `REUSED` / `LOGGED_IN` → proceed. `FAILED` → report **blocked** to the caller.
-- One **persistent session** is kept alive so the app reuses/refreshes its own
-  token, minimising interactive logins. **Don't `close-all` between runs.**
-- Env the guard reads: `TEST_BROWSER_BASE_URL` (required; or pass as arg 2),
-  `TEST_BROWSER_USERNAME` / `TEST_BROWSER_PASSWORD` (only if a login form appears;
-  the **only** secrets, from `.env.local`), and `TEST_BROWSER_LOGIN_USER` /
-  `_LOGIN_PASS` / `_LOGIN_SUBMIT` (login-form selectors, from the **app-map**;
-  default to stock Keycloak if unset).
-- **Base URL** = app entry origin **+ route** (not the SSO/auth URL). The app-map
-  holds the **default origin** (the common case) + the route grammar; a per-user /
-  per-run value overrides the origin via `TEST_BROWSER_BASE_URL` (e.g. localhost
-  port vs a deployed env).
-- **Why a persistent session, not token injection / `storageState` reuse:** if the
-  app uses OIDC authorization-code + PKCE with id_token **nonce** validation
-  (common), a restored profile or injected bearer fails on bootstrap
-  (`wrong state/nonce`) — a live session is the reliable reuse path. `auth.sh`
-  self-recovers a stranded `/login/callback` once before falling back to login.
-- **Known quirk — retry once on a cold `FAILED`.** On a cold/stranded session the
-  **first** `auth.sh` call can return `FAILED`: its one-shot recovery kicks a fresh
-  OIDC flow but *returns before that flow settles*. A **single retry** then returns
-  `REUSED`. So **don't treat the first `FAILED` as `blocked`** — retry once, and
-  only report `blocked` if it fails again. (Root cause is being addressed on the
-  auth-provider side; observed across sessions and manual browser use.)
+
+Only these stops (D15); the first failure stops the run with one fix line (D9):
+
+| Code | Means |
+|---|---|
+| `NO_PROJECT` / `BAD_CONFIG` | no or invalid `.test-browser/project.toml` / TOML file |
+| `NO_SERVER` | the target is not in `servers.toml` (or the file is missing) |
+| `NO_CREDS` | an actor has no `[<server>.<actor>]` login + password (placeholder `CHANGE_ME` counts as missing) |
+| `UNREACHABLE` | the origin gives no HTTP answer; for `local`, the fix line is the `[local] serve` command |
+| `PROFILE_MISMATCH` | live profiles differ from the expected ones |
+
+A `login = "manual"` server needs no credentials. Profiles that need a login to read are a
+**note**, not a stop: read them in the logged-in session —
+`playwright-cli -s=<session> --raw eval "async () => (await (await fetch('<source>')).json())['<field>']"`.
+No identity, role or version checks.
+
+On a stop: report the code, the message and the fix line to the caller, and **stop**. Never
+work around a missing server or credential.
+
+## Login (reuse-or-login)
+
+```sh
+scripts/login.py <session> --server <server|url> --actor <actor> [--route /path] [--run <run-id>] [--json]
+```
+
+- **Session name** = `<id>-<server>-<actor>` (for example `fna-ui-dev1-admin`), so each
+  account keeps its own session and reuses it.
+- It opens or reuses the session on `--route` (default `[login] start`), waits until the
+  **full URL** stops changing, and decides: **logged in** = on the app host **and** no
+  visible password field **and** not on a `…callback` page **and** the `ready` marker
+  visible (when given). A stranded callback is recovered once (clear this origin's storage,
+  one clean navigation); a silent token refresh is waited out once.
+- Not logged in and a password field is visible → **generic form fill**: the visible
+  password field + the visible text/email field of the same form, then Enter.
+  `project.toml [login] user / pass / submit` override it.
+- Outcomes:
+
+| Output | Exit | Then |
+|---|---|---|
+| `REUSED` / `LOGGED_IN` | 0 | go on |
+| `REFUSED` + the visible error text | 1 | stop: wrong login or password (the fix line names the section) |
+| `LOGIN_FAILED` | 1 | stop: no form, two-step login, ready marker missing, or the attempt limit |
+| `MANUAL_NEEDED` | 1 | stop: nobody logged in in the headed window in time |
+| `UNREACHABLE` | 1 | stop: the browser could not open the start URL |
+| `NO_*` / `BAD_CONFIG` | 2 | stop: context missing (no browser was opened) |
+
+- **Max 2 form submits per account per run** (`--run`; default: today). The third call
+  stops with `LOGIN_FAILED` (attempt limit). Do not retry in a loop. Use
+  `--reset-attempts` **only** after the person says they fixed the credentials.
+- **`login = "manual"`** (for example Game Warden): `login.py` opens a **headed** window and
+  waits (default 300 s, `--manual-wait`) for the person to log in; later calls reuse the
+  session. Call it with a Bash timeout above the wait. Never ask for a password in the chat.
+- `--check` only reports whether the credentials exist (`OK` / `NO_CREDS`), with no browser.
+- **Legacy:** `login.py <session> --url <app url>` (no `--actor`) takes the one legacy user.
+  `scripts/auth.sh <session> <url>` is a **shim** with the old contract
+  (`REUSED | LOGGED_IN | FAILED …`) for callers that are not moved yet; it is removed when ILO
+  moves to `project.toml` (FNA-15478).
+- **Why a live session, not token injection:** with OIDC authorization-code + PKCE and a
+  nonce check, a restored profile or an injected bearer fails on bootstrap. A live session
+  is the reliable reuse path.
+
+## Sessions and cleanup
+
+- Headless `playwright-cli` sessions shut down by themselves after **one hour idle**. Keep
+  the session between calls of one run — that is the reuse.
+- Headed sessions (manual login) never time out. Leaked daemons show up as extra Chrome
+  apps in the Dock. Reap by name when the caller is done, or on request:
+
+  ```sh
+  scripts/kill-playwright-browsers.sh --list                # show sessions
+  scripts/kill-playwright-browsers.sh fna-ui-dev1-admin     # kill only these sessions
+  ```
+
+  It only signals processes with a Playwright marker, never a real Chrome. Never kill
+  sessions you did not open; never `close-all`.
 
 ## App-map — the baseline UI model
 
-- Read the **`app-map.md`** the project supplies (see its own conventions). It's a
-  **user's mental model** — routes, chrome, selector patterns, terminology — that
-  lets you **infer** new/variant UI from patterns rather than re-crawling.
-- **Several apps in one repo:** `app-map.md` is the default map; a sibling
-  `app-map-<app-id>.md` maps another app in the same repo (`app-map.md` names it at
-  the top). Load the one whose URL grammar matches the target URL (or the app the
-  scenario names); load both only for a cross-app flow. They share `.env.local`
-  unless a map says otherwise.
-- **On a miss** (an element the map names won't resolve, or an unmapped screen):
-  resolve it **live for this run only** via `snapshot` — note it as a "live
-  fallback"; **do not silently rewrite the app-map.**
-- **Branch-aware staleness:** on a **feature branch** a miss is *expected* (quiet
-  fallback); on the **default branch** a persistent miss means the baseline is
-  stale → surface "app-map looks out of date". The app-map's sole writer is a
-  deliberate manual refresh (a re-crawl), typically after a feature merges.
+- Read the app-map of the app whose `[apps.<name>] match` fits the target URL
+  (`tbcontext.py --url <url>` names it). Load two maps only for a cross-app flow.
+- It is a **user's mental model** — routes, chrome, selector patterns, load landmarks,
+  terminology, Profiles table, sandbox and write rules — so you can infer new UI from patterns.
+- **On a miss** (an element the map names won't resolve, or an unmapped screen): resolve it
+  **live for this run only** via `snapshot`, note it as a **live fallback**; **do not rewrite
+  the app-map.**
+- **Branch-aware staleness:** on a feature branch a miss is expected; on the default branch a
+  persistent miss means the map is stale → say "app-map looks out of date".
+- `test-data.md`: read it **only** when a step needs test data (D13).
 
 ## Interacting (the loop callers drive through you)
 
-- **Navigate:** base URL + the app-map route; wait for the page's **load landmark**
-  before asserting.
-- **Observe:** `snapshot` for the interactive-element refs; `console` / `requests`
-  when a caller needs error or network evidence.
+- **Navigate:** origin + the app-map route; wait for the page's **load landmark**.
+- **Observe:** `snapshot` for element refs; `console` / `requests` when the caller needs
+  error or network evidence.
 - **Act:** click/fill/select by the preferred selectors; on a miss, resolve live.
-- **Capture:** `screenshot` for evidence the caller will reference by path;
-  `console` dump when something errors.
-- **Annotated screenshot** (when a caller asks for one — a failure, a warning, a note):
-  copy `scripts/annotate.template.js` to a scratch path, fill its `CFG` (target
-  selector, `kind` fail/warn/note, one-line heading, expected, actual, output path), and
-  run `playwright-cli -s=<session> run-code --filename <copy>.js`. It frames the
-  element, adds a callout with an arrow ("Expected" / "Actual" lines only when set), saves the viewport, and
-  removes the overlay. Point the target at the element that *shows* the problem; the
-  callout places itself unless you pass `box`.
-- **Human-pause for unautomatable steps.** For flows that *cannot* be driven
-  headlessly — real OAuth consent, a payment provider, an emailed/SMS code — **stop
-  and ask the human to complete that step**, then continue. Never fake or skip it
-  silently. (Routine app login is handled by `auth.sh`; this is only for genuine
-  third-party/out-of-band steps.)
+- **Capture:** `screenshot --filename=<path>` into the caller's output dir.
+- **Annotated screenshot** (on request): copy `scripts/annotate.template.js` to a scratch path,
+  fill its `CFG` (target, `kind` fail/warn/note, heading, expected, actual, output path), run
+  `playwright-cli -s=<session> run-code --filename <copy>.js`.
+- **Network evidence:** report only method, path (no query string), status and a count. Never
+  copy headers, bodies, cookies, query strings or tokens (a query can carry `code=` / `token=`).
+- **Human pause for unautomatable steps** (real OAuth consent, a payment provider, an emailed
+  or SMS code): stop and ask the person to do that step, then continue. Never fake it.
+
+## Missing or wrong context → stop with one fix line
+
+Never guess. Report the code, what is missing, and one fix line, then stop. Examples:
+
+- `NO_SERVER  no server 'dev2' in servers.toml (known: dev1, dev3)` /
+  `fix: add [dev2] origin = "https://…" to ~/.config/test-browser/fna-ui/servers.toml`
+- `NO_CREDS  [dev1.user] password is missing or a placeholder` /
+  `fix: add [dev1.user] with login and password to ~/.config/test-browser/fna-ui/credentials.toml (chmod 600)`
+
+## Cold scaffold (first run in a project)
+
+When asked to set up `.test-browser/` for a project:
+
+1. Create `.test-browser/`. Add `.test-browser/.temp/` and `.playwright-cli/` to the
+   project's **root** `.gitignore` (not a nested one).
+2. Ask for (or confirm) the **project id**, the **apps** and their URL prefixes, a
+   **protected start route**, and a **`ready`** landmark. Write `project.toml`.
+3. Crawl the seed routes of each app and distil `app-map.md` (+ `app-map-<app>.md` per extra
+   app): routes + role/name selectors + a load landmark per page + sandbox/write rules + a
+   file → route table stub.
+4. Write `README.md`: what the apps are, how to open them, the setup step, and the two
+   user-level templates above (empty values), what is git-ignored.
+5. Tell the person to create `~/.config/test-browser/<id>/servers.toml` and
+   `credentials.toml` (chmod 600) from the templates. **Do not create or fill
+   `credentials.toml` yourself.** Then run `preflight.py` and `login.py` to prove the setup.
+
+No scripts go into `.test-browser/` — it holds data only.
 
 ## Boundary (defend it)
 
-- **Drive and observe only.** No scenario list, no pass/fail roll-up, no diff
-  analysis, no code edits, no commits, no tracker writes. A caller decides what to
-  test and what the result means.
-- **Never print the password** (pass via env; suppress fill output).
-- **Don't `close-all`** the session between runs — that defeats token reuse.
-- **Read-mostly on the app-map:** live fallbacks for the current run; the baseline
-  changes only by a deliberate refresh.
+- **Drive and observe only.** No scenario list, no pass/fail roll-up, no diff analysis, no
+  code edits, no commits, no tracker writes.
+- **Never see, print or type a password.** Only `login.py` handles it.
+- **Read-mostly on the app-map:** live fallbacks for the current run only.
 
 ## Outputs
 
-This skill produces **evidence**, not verdicts: screenshots, console/request dumps,
-and live-fallback notes, written into the **output dir the caller supplies**
-(default for ad-hoc use: `<project>/.test-browser/.temp/`). The caller
-(`smoke-test` / `discover` / `review-evidence`) composes these into its own report.
+**Evidence**, not verdicts: screenshots, console/request summaries and live-fallback notes,
+written into the **output dir the caller supplies** (default for ad-hoc use:
+`<repo>/.test-browser/.temp/<run-id>/`). The caller composes them into its own report.
