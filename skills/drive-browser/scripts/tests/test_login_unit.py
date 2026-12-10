@@ -1,5 +1,6 @@
 """login.py without a browser: credentials, placeholders, attempt counter, --check, secret handling."""
 
+import argparse
 import io
 import json
 import os
@@ -79,6 +80,55 @@ class CredentialsTest(unittest.TestCase):
         self.assertEqual(login.legacy_credentials(legacy / ".test-browser"), ("x", DUMMY_PASSWORD))
         with EnvPatch(TEST_BROWSER_USERNAME="envu", TEST_BROWSER_PASSWORD="envp"):
             self.assertEqual(login.legacy_credentials(legacy / ".test-browser"), ("envu", "envp"))
+
+
+class StartUrlTest(unittest.TestCase):
+    """--url deep links on --server (regression: a hash route has the path '/' and was dropped)."""
+
+    def setUp(self):
+        self.d = tmpdir()
+        self.proj, self.cfg = make_project(self.d.name, PROJECT, SERVERS, CREDS)
+        self.env = EnvPatch(TEST_BROWSER_CONFIG_HOME=self.cfg, TEST_BROWSER_STATE_DIR=Path(self.d.name) / "state")
+        self.env.__enter__()
+
+    def tearDown(self):
+        self.env.__exit__()
+        self.d.cleanup()
+
+    def start(self, url, route=None):
+        a = argparse.Namespace(server="dev1", actor="admin", url=url, route=route, dir=str(self.proj))
+        return login.plan(a)["start"]
+
+    def test_hash_route_on_root_path_is_kept(self):
+        for url in ("https://dev1.example.test/#/HigprApTW2/agent-stable/x",
+                    "https://dev1.example.test#/ws/x",
+                    "https://dev1.example.test/ca2/#/dash/1",
+                    "https://dev1.example.test/?ws=1"):
+            self.assertEqual(self.start(url), url)
+
+    def test_bare_origin_url_falls_back_to_the_start_route(self):
+        for url in ("https://dev1.example.test", "https://dev1.example.test/", "https://dev1.example.test/#/"):
+            self.assertEqual(self.start(url), "https://dev1.example.test/app")
+
+    def test_route_wins_over_url(self):
+        self.assertEqual(self.start("https://dev1.example.test/#/ws/x", route="/users"),
+                         "https://dev1.example.test/users")
+
+    def test_open_start_after_login_goes_back_to_the_deep_link(self):
+        calls = []
+
+        class FakeBrowser(login.Browser):
+            def pc(self, *args, timeout=60):
+                calls.append(args)
+                return 0, ""
+
+        start = "https://app.test/#/ws/x"
+        lg = login.Login(FakeBrowser("s"), start)
+        lg.settle = lambda max_s=None: {"href": start}
+        self.assertEqual(lg.open_start({"href": start}), {"href": start})
+        self.assertEqual(calls, [])  # already there: no navigation
+        self.assertEqual(lg.open_start({"href": "https://app.test/"}), {"href": start})
+        self.assertEqual(calls, [("goto", start)])
 
 
 class AttemptsTest(unittest.TestCase):

@@ -157,11 +157,13 @@ work around a missing server or credential.
 ## Login (reuse-or-login)
 
 ```sh
-scripts/login.py <session> --server <server|url> --actor <actor> [--route /path] [--run <run-id>] [--json]
+scripts/login.py <session> --server <server|url> --actor <actor> [--route /path | --url <deep link>] [--run <run-id>] [--json]
 ```
 
 - **Session name** = `<id>-<server>-<actor>` (for example `fna-ui-dev1-admin`), so each
   account keeps its own session and reuses it.
+- `--url <deep link>` (a path, a query or a hash route such as `http://localhost:4201/#/ws/x`)
+  opens that page instead of the route, also after a fresh login; `--route` wins over it.
 - It opens or reuses the session on `--route` (default `[login] start`), waits until the
   **full URL** stops changing, and decides: **logged in** = on the app host **and** no
   visible password field **and** not on a `…callback` page **and** the `ready` marker

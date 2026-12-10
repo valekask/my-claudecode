@@ -81,6 +81,18 @@ class LiveLoginTest(unittest.TestCase):
         self.assertTrue(out2.startswith("REUSED"), out2)
         self.assert_no_leak(out1, out2)
 
+    def test_hash_deep_link_opens_after_login(self):
+        # The form post redirects to /app and drops the hash: login.py must open the deep link again.
+        s = self.session()
+        deep = f"http://localhost:{self.app.port}/app#/ws/agent-stable/x"
+        with self.env("r-deep"):
+            rc, out = call(s, "--server", "fake", "--actor", "admin", "--url", deep)
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(out.startswith("LOGGED_IN"), out)
+        href = subprocess.run(["playwright-cli", f"-s={s}", "--raw", "eval", "() => location.href"],
+                              capture_output=True, text=True, timeout=60).stdout
+        self.assertIn("#/ws/agent-stable/x", href)
+
     def test_successful_logins_do_not_use_up_the_attempt_limit(self):
         outs = []
         with self.env("r-fresh"):

@@ -5,6 +5,9 @@
   login.py <session> --server <name|url> --actor <actor> --check      # creds present? no browser
   login.py <session> --url <url>                                       # legacy: one user per project
 
+`--url <deep link>` with --actor opens that page (a path, a query or a hash route such as
+`http://host/#/ws/x`) instead of the route, also after a login; `--route` wins over it.
+
 Project mode (`.test-browser/project.toml` found):
   origin + login mode from  ~/.config/test-browser/<id>/servers.toml   [<server>]
   login + password from     ~/.config/test-browser/<id>/credentials.toml [<server>.<actor>]
@@ -360,6 +363,14 @@ class Login:
                 kind = "out"
         return kind, st
 
+    def open_start(self, st):
+        """After a login the app may land on its default page (a form post or an IdP redirect drops
+        a hash route). Open the start URL once more when the page is not on it. → last probe."""
+        if (st or {}).get("href") == self.start:
+            return st
+        self.b.pc("goto", self.start)
+        return self.settle()
+
     def submit(self, user, password, wait_ms=8000):
         cfg = {"user": user, "pass": password, "wait": wait_ms,
                "sel": {"user": self.sel.get("user"), "pass": self.sel.get("pass"), "submit": self.sel.get("submit")}}
@@ -367,6 +378,13 @@ class Login:
 
 
 # ---------------------------------------------------------------- flow
+
+
+def is_deep_link(url):
+    """True when the URL names a page, not only the origin: a path, a query, or a hash route
+    (`http://host/#/x` has the path `/`, but it is a deep link)."""
+    p = urlsplit(url)
+    return p.path not in ("", "/") or bool(p.query) or p.fragment not in ("", "/")
 
 
 def plan(args):
@@ -380,7 +398,7 @@ def plan(args):
         t = ctx["target"]
         login_cfg = ctx["login"]
         route = args.route or login_cfg.get("start") or "/"
-        start = args.url if (args.url and not args.route and urlsplit(args.url).path not in ("", "/")) \
+        start = args.url if (args.url and not args.route and is_deep_link(args.url)) \
             else t["origin"] + (route if route.startswith("/") else "/" + route)
         return {"mode": "project", "tb": Path(ctx["dir"]), "id": ctx["id"], "server": t["name"],
                 "actor": args.actor, "manual": t["login"] == "manual", "start": start,
@@ -426,7 +444,7 @@ def manual_login(p, browser, login, wait_s):
         time.sleep(3)
         st = login.probe()
         if login.classify(st) == "in":
-            return "LOGGED_IN", st, "(manual)"
+            return "LOGGED_IN", login.open_start(st), "(manual)"
     raise Stop("MANUAL_NEEDED", f"nobody logged in within {wait_s} s",
                f"log in to {p['server']} in the open window, then run login.py again")
 
@@ -483,7 +501,7 @@ def run(args):
         kind = login.classify(st)
     if kind == "in":
         count_attempt(state, run_id, p["account"], reset=True)
-        return "LOGGED_IN", p, st, f"(attempt {n}/{MAX_ATTEMPTS})"
+        return "LOGGED_IN", p, login.open_start(st), f"(attempt {n}/{MAX_ATTEMPTS})"
     if kind == "form":
         err = r.get("error") or "the password field is still shown"
         raise Stop("REFUSED", f"login refused: {err} (attempt {n}/{MAX_ATTEMPTS})",
