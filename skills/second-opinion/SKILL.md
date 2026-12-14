@@ -27,7 +27,9 @@ overrides the role's default.
 
 **Fallback order.** The role lists providers; each provider lists models. A model the CLI rejects as
 not supported → the next model (and it is skipped until the CLI version changes). A quota or budget
-error → the next provider. Any other error → one retry, then the next provider. Nothing left →
+error → the next provider. A timeout (`timeout_s`) → the next provider at once: a retry would double
+the wait, and on a capped provider book a second allowance. Any other error → one retry, then the next
+provider. Nothing left →
 `status: unavailable` with every reason; the caller skips the role.
 
 **Budget, per adapter:**

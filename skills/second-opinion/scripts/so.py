@@ -37,7 +37,8 @@ STATE_DIR = os.path.join(
 EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 
 # Error classes. "model" -> try the next model of the same provider; "quota" -> skip the provider;
-# "error" -> retry once, then skip the provider.
+# "timeout" -> skip the provider at once (a retry would double a long wait and, for a capped
+# provider, book a second allowance); "error" -> retry once, then skip the provider.
 QUOTA_WORDS = ("rate limit", "rate_limit", "usage limit", "quota", "429", "insufficient",
                "credit", "limit reached", "max_budget", "budget")
 MODEL_WORDS = ("not supported", "model metadata", "does not exist", "may not exist",
@@ -103,8 +104,13 @@ def today():
     return dt.date.today().isoformat()
 
 
+TIMEOUT_MARK = "timeout after "  # the message sh() returns when a call runs out of time
+
+
 def classify(text):
     low = (text or "").lower()
+    if TIMEOUT_MARK in low:
+        return "timeout"
     if any(w in low for w in MODEL_WORDS):
         return "model"
     if any(w in low for w in QUOTA_WORDS):
@@ -118,7 +124,7 @@ def sh(cmd, cwd=None, stdin_text=None, timeout=60, env=None):
                            capture_output=True, text=True, timeout=timeout, env=env)
         return p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired:
-        return 124, "", f"timeout after {timeout}s"
+        return 124, "", f"{TIMEOUT_MARK}{timeout}s"
     except OSError as e:
         return 127, "", str(e)
 
@@ -414,7 +420,7 @@ def cmd_check(args):
 def attempt(call, model):
     res = call(model)
     if not res["ok"] and res["kind"] == "error":
-        res = call(model)  # one retry for a generic failure; never for quota or model errors
+        res = call(model)  # one retry for a generic failure; never for timeout, quota or model errors
     return res
 
 
