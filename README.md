@@ -158,6 +158,16 @@ An **independent, deeper read on one hard decision** before the author commits t
 - Called by `brainstorming` and `writing-plans`; also directly as `/advisor <decision>`
 - **Split** - the skill holds the caller's side (triggers, brief, what to do with the answer); the agent holds the advisor's side (how to work, answer shape, model, effort, tools)
 
+#### `second-opinion`
+
+**A read from a model of another provider or tier** (Codex, Fable, …), with the calling Claude session owning the result. One runner (`scripts/so.py`) knows each CLI, its models, effort and budget; roles (`reviewer` now, `advisor` and a council later) are just a prompt template + a JSON schema.
+
+- **Budget-aware** - `check` never makes a paid call: Codex is refused when its saved 5-hour / weekly quota is over the cap; a `claude -p` provider (Fable) has a daily USD cap from the runner's own spend log, and each call gets `--max-budget-usd` = what is left
+- **Fallback** - model → next model (unsupported), provider → next provider (quota / budget / repeated error), nothing left → `unavailable` with every reason
+- **Claude owns every finding** - each claim is checked in the code (confirmed / duplicate / rejected); what Claude cannot confirm is disputed once, in the same model session; its source tag and the ledger counts stay in `review.md`, so you can later see how much each model found
+- **Config, not code** - `defaults.json`, then `~/.claude/second-opinion.json`, then `<repo>/.claude/second-opinion.json`
+- Called by `polish` (role `reviewer`); directly as `/second-opinion check`
+
 #### `subagent-driven-development`
 
 The **default executor**. Implements the plan task-by-task. Each task is implemented by a fresh subagent in isolated context, then reviewed in two stages, with a user checkpoint before the next task.
@@ -273,6 +283,7 @@ The **pre-verification quality pass** - the one phase that mutates code after ex
 - **Format** first (runs `formatting`), then **select gates by risk**: a **pluggable primary reviewer** (CodeRabbit or built-in `/code-review`) always, plus `/security-review`, `trace-workflow`, `trace-dataflow`, `checklist-review`, or `/simplify` (surface-only) when the change warrants them
 - **Each gate dispatched with an explicit model + effort** matched to the thinking it does - `trace-*` at `xhigh`, `/security-review` at `high`, `checklist-review` and `/simplify` at `medium`, the CodeRabbit wrapper on `sonnet` - rather than inheriting whatever the session runs at
 - **Effort-tuned primary review** - when the built-in reviewer runs, its effort level (`low` → `max`) is **judged from the diff**, not from file count alone: mechanical diffs get `low`, cross-layer or security-sensitive work `high`, migrations / auth / money math `xhigh`-`max`. A higher level only costs time and tokens — it never widens what polish auto-applies — so unsure means go up a level. The level and its reason land in the ledger
+- **Second opinion** - a model of another provider (Codex first, Fable as a capped fallback, via `second-opinion`) reviews the same change in parallel whenever its quota allows, at an effort one step lighter than the change's risk tier; this session checks each of its findings in the code, disputes what it cannot confirm, and only then lets it into the list. Unavailable → skipped with the reason, never a failure
 - **Compare mode** (`--compare`) runs both reviewers and reports each one's unique catches — for evaluating which to standardize on; pins the built-in to `medium` so the comparison is apples-to-apples
 - **Auto-applies only meaningful fixes** - High-confidence + Critical/High + mechanical. Everything else (Medium/Low, uncertain, judgment-dependent) is surfaced, not changed. Bounded to 3 fix→recheck loops per gate
 - Saves the **full report** (all severities) to `<task>-<slug>-review.md` for rule-tuning; makes no commits
