@@ -34,6 +34,7 @@ Inspect the diff (`git diff` / changed file types) and choose gates. Do NOT run 
 | Gate | Run when |
 |------|----------|
 | **Primary code reviewer** (see below) | **Always** — the baseline correctness review |
+| **Second opinion** (`second-opinion` skill, role `reviewer`) | **Always**, when `so.py check reviewer` returns `ok` — a model of another provider reviews the same change. Unavailable (no CLI, no login, quota or daily budget used) → skipped with the runner's reason; never a failure |
 | **`/security-review`** (built-in) | Diff touches security-sensitive surface: auth, guards, interceptors, input handling, secrets, external HTTP, file/URL handling |
 | **`trace-workflow`** | Diff adds or modifies conditional logic (branches/switches/guards in services, stores, utils, effects, reducers, selectors) |
 | **`trace-dataflow`** | Diff crosses layers: service/store **and** component, or effects/reducers/selectors, or HTTP calls |
@@ -66,6 +67,18 @@ Escalate a level above the table when the diff is small but consequential — a 
 
 The only cost of a higher level is time and tokens, and it does not widen what polish will change on its own — the Step 5 triage rules (High/Critical + high confidence + mechanical) still bound auto-fix, so deeper review produces more *surfaced* findings, not more autonomous mutation. Prefer going a level up when genuinely unsure.
 
+**Effort level (second opinion).** Use the same risk tier as the table above, one step lighter — a
+second opinion is there to catch what the other gates miss, but it spends a subscription quota or a
+daily budget:
+
+| Risk tier (table above) | Second-opinion effort |
+|---|---|
+| `low` | `low` |
+| `medium`, `high` | `medium` |
+| `xhigh`, `max` | `high` |
+
+Pass it as `so.py run … --effort <level>` and state it with the gate selection.
+
 Under `--compare`, pin the built-in reviewer to `medium` — comparing it against CodeRabbit is meaningless if its effort varies between runs.
 
 **Compare mode** (opt-in, e.g. `polish --compare`): run **both**, then report each reviewer's findings side by side, highlighting **unique catches** (what each found that the other missed) and overlap. Use this to evaluate which reviewer gives better signal on this codebase before standardizing on one. Note: compare mode is for evaluation — don't run both as the steady state (double latency/noise).
@@ -85,10 +98,18 @@ The selected gates are independent reviewers, so **dispatch them concurrently** 
 | `/simplify` | session (Opus) | `medium` | judgment-level proposals, surfaced only |
 | Primary reviewer — CodeRabbit | `sonnet` | `medium` | runs an external tool and parses its output |
 | Primary reviewer — built-in `/code-review` | session | its own level (the table above) | the level argument controls its depth |
+| Second opinion | the runner's config (Codex first, Fable fallback) | by risk tier — see below | not a subagent: start `so.py run` with Bash `run_in_background` from this session, because this session must check its findings (Step 5) |
 
 The subagent invokes the gate's skill through the Skill tool, so a skill's own `effort:` still applies while it runs — keep the two in step.
 
 ### Step 5: Triage and auto-fix (bounded, meaningful-only)
+
+**Second-opinion findings first.** Before triage, handle the second-opinion run as its skill says
+(`second-opinion` → "Role: reviewer", steps 3–4): check each finding in the code, merge duplicates
+with other gates' findings, and dispute what you cannot confirm (one round).
+Only `confirmed` and `duplicate` findings — and `disputed` ones at High or above — enter the list
+below. Its findings never auto-apply on the model's word: the Auto-apply rule below needs **your**
+high confidence after reading the code.
 
 For each finding, classify:
 
@@ -142,6 +163,7 @@ Save **all** findings (every severity, fixed and surfaced) to `.claude/temp/<tas
 4. **trace-dataflow** — ran (result) or skipped (why, e.g. change stays within one layer).
 5. **`/security-review`** — ran (result) or skipped (why, e.g. no security-sensitive surface).
 6. **`/simplify`** — ran (result: simplification proposals surfaced) or skipped (why, e.g. trivial/config-only diff). Proposals are surfaced, never auto-applied.
+7. **Second opinion** — ran: the provider, model and effort (and "fallback" when the first provider was skipped, with its reason), findings `n` → confirmed / duplicate / rejected / disputed, the dispute round if one ran, and the cost (Fable) or quota left (Codex). Skipped: the runner's reason.
 
 ### Step 7: Report in chat and hand off
 
@@ -150,7 +172,7 @@ The chat report is the **decision view**: the user reads it instead of `review.m
 ````markdown
 ## ✅ Auto-fixed (1)
 
-**1. Bug · High**
+**1. Bug · High** · 2nd opinion: GPT-6.3-Astra, confirmed
 **Problem:** Spinner overlay stays on after an auto-refresh and blocks clicks.
 **Changed:** clear the loading flag when a normal reload starts.
 **Check:** auto-refresh on, then change page size.
@@ -187,6 +209,7 @@ The chat report is the **decision view**: the user reads it instead of `review.m
 | Trace dataflow | ✓ | 1 high (fixed), 2 medium |
 | Security | – | skipped: no auth / HTTP change |
 | Simplify | ✓ | 8 ideas, 1 recommended |
+| 2nd opinion · GPT-6.3-Astra | ✓ | 4 found: 1 confirmed, 1 also found, 2 rejected |
 
 Build ✓ · Unit tests ✓ 5120/5120
 
@@ -196,6 +219,7 @@ Ready for verify once 2 is settled.
 Rules for the report:
 - **Order:** `## ✅ Auto-fixed (n)`, then `## 🚩 Needs you (n)`, then the footer line, then `## Gates`, then the build/test line, then one closing line on what happens next.
 - **Items are a list, never a table.** Each item is a block: a bold `**<n>. <Kind> · <Severity>**` line, then one bold-labelled line per field — auto-fixed: `**Problem:**`, `**Changed:**`, `**Check:**` (what to look at during verify); needs-you: `**Problem:**`, `**Fix:**`, `**Size:**`, then the recommendation as its own bold label — `**Fix now:**`, `**Later:**` or `**Skip:**` — followed by the reason. A `---` line after every item.
+- **Source tag:** an item that came from the second opinion carries ` · 2nd opinion: <model>, confirmed` (or `found by both`, or `disputed`) after its heading. Other items carry no tag.
 - **Numbering:** one plain sequence `1..n` across both sections, matching `review.md`, so the user can point at an item. Never gate ids (`ST-3`, `CR-2`, …), never `file:line` in chat.
 - **Needs you lists only items whose Status is `open`.** Items already decided (`fixed`, `later`, `skip`, `accepted`) stay in `review.md` and leave the chat report.
 - **Only Medium and above** appear as items; Low is a count in the footer. A `/simplify` proposal appears only when its recommendation is `Fix now`.
@@ -217,5 +241,7 @@ End with the handoff: the change is ready for **manual verification + smoke test
 - Drop Low/Medium findings from the saved report
 - Surface a Medium-or-above finding without a confirmed Problem, a concrete Fix and a Recommend — the user should never have to open the code to decide
 - Put Low items, gate ids or `file:line` in the chat report
+- Pass a second-opinion finding on unchecked — confirm it in the code, merge it, or dispute it first
+- Fail or block polish because the second opinion is unavailable — skip it with the reason
 - Perform any git operations (no add, no commit) — that's `ship`, and only after verification
 - Treat polish as the end — manual verification still happens after it

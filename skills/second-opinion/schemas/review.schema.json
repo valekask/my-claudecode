@@ -1,0 +1,30 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "findings"],
+  "properties": {
+    "summary": {
+      "type": "string",
+      "description": "One or two sentences: what the change does and how much of it you read."
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "kind", "severity", "confidence", "file", "line", "problem", "scenario", "fix"],
+        "properties": {
+          "id": { "type": "string", "description": "F1, F2, ... in order." },
+          "kind": { "type": "string", "enum": ["bug", "improvement"] },
+          "severity": { "type": "string", "enum": ["critical", "high", "medium", "low"] },
+          "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
+          "file": { "type": "string", "description": "Repo-relative path." },
+          "line": { "type": ["integer", "null"] },
+          "problem": { "type": "string", "description": "What goes wrong, for whom, in one plain sentence." },
+          "scenario": { "type": "string", "description": "Concrete input or state that triggers it, and the wrong result." },
+          "fix": { "type": "string", "description": "The concrete change, one sentence." }
+        }
+      }
+    }
+  }
+}

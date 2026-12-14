@@ -1,0 +1,32 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["responses"],
+  "properties": {
+    "responses": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "verdict", "severity", "argument"],
+        "properties": {
+          "id": { "type": "string", "description": "The finding id the response is about." },
+          "verdict": {
+            "type": "string",
+            "enum": ["stand", "withdraw", "revise"],
+            "description": "stand: the finding holds as written. withdraw: the counter-evidence is right. revise: it holds, changed (see severity and argument)."
+          },
+          "severity": {
+            "type": ["string", "null"],
+            "enum": ["critical", "high", "medium", "low", null],
+            "description": "The new severity for revise; null otherwise."
+          },
+          "argument": {
+            "type": "string",
+            "description": "Why, with the code you read (path:line). For stand: the trace that the counter-evidence missed."
+          }
+        }
+      }
+    }
+  }
+}
