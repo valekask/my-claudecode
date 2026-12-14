@@ -1,6 +1,6 @@
 ---
 name: second-opinion
-description: "Get an independent read from a model of another provider or tier (Codex, Fable, ...) through one runner that knows each CLI, its model list, effort and budget — and handle what comes back: the calling Claude session checks every claim against the code, disputes the ones it cannot confirm in the same model session, and owns the result. Role `reviewer` is a gate of `polish`. Checks availability and quota before any paid call and skips cleanly when there is none. Read-only on the reviewed repo. Use when a skill names a second-opinion role, or directly as /second-opinion check."
+description: "Get an independent read from a model of another provider or tier (Codex, Fable, ...) through one runner that knows each CLI, its model list, effort and budget — and handle what comes back: the calling Claude session checks every claim against the code, disputes the ones it cannot confirm in the same model session, and owns the result. Role `reviewer` is a gate of `polish`; roles `advisor` / `advisor-deep` are the panel of the `advisor` skill. Checks availability and quota before any paid call and skips cleanly when there is none. Read-only on the reviewed repo. Use when a skill names a second-opinion role, or directly as /second-opinion check."
 ---
 
 # Second opinion
@@ -128,8 +128,21 @@ for a duplicate). In `review.md`, keep the model's id (`SO-F1`) next to the gate
 confirmed / duplicate / rejected / disputed counts. To answer "how many bugs did Codex find in the last
 two weeks", count those across the task folders — there is no separate stats log.
 
-## Later roles
+## Roles: advisor, advisor-deep (panel)
 
-`advisor` (the same brief to another provider, both answers compared) and a council (several
-providers, one exchange round, Claude as judge) are planned. They add a `roles/<role>.md` template,
-a schema and a `roles` entry in `defaults.json` — the runner does not change.
+A role with `"mode": "panel"` runs **all** its providers in parallel, not the first usable one. The
+result file holds `answers[]` (one per model, each with its `output`) and `unavailable[]` (who did not
+answer, and why); `status` is `ok` when at least one answered. `check` lists every panelist.
+
+- `advisor` — Codex, effort `high`: a consult while writing a spec or plan.
+- `advisor-deep` — Codex + Fable (user config), effort `high`: the pre-mortem and `/advisor` directly.
+
+Both use `roles/advisor.md` (the brief goes in as `BRIEF`) and `schemas/advisor.schema.json` (the
+advisor's seven fields). The `advisor` skill owns the flow: the panel answers first, then the Opus
+`advisor` agent forms its own view and judges them. A panel has no reply round.
+
+## Adding a role
+
+A template in `roles/`, a schema in `schemas/`, and a `roles` entry (`providers`, `effort`, `schema`,
+optional `template`, `reply_template`, `mode`) in `defaults.json` or the user config — the runner does
+not change.

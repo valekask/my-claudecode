@@ -1,0 +1,25 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["premise", "recommendation", "confidence", "why", "main_risk", "missed", "needs_human"],
+  "properties": {
+    "premise": { "type": "string", "description": "\"ok\", or what in the brief the evidence contradicts." },
+    "recommendation": { "type": "string" },
+    "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
+    "why": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["point", "source"],
+        "properties": {
+          "point": { "type": "string" },
+          "source": { "type": "string", "description": "path:line, F-n, ADR id." }
+        }
+      }
+    },
+    "main_risk": { "type": "string" },
+    "missed": { "type": "string" },
+    "needs_human": { "type": "string", "description": "\"no\", or the one question to ask." }
+  }
+}

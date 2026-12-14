@@ -3,7 +3,10 @@
     "codex": {
       "adapter": "codex",
       "models": [],
-      "max_used_percent": { "primary": 90, "secondary": 85 }
+      "max_used_percent": {
+        "primary": 90,
+        "secondary": 85
+      }
     },
     "claude": {
       "adapter": "claude",
@@ -15,10 +18,32 @@
   },
   "roles": {
     "reviewer": {
-      "providers": ["codex"],
+      "providers": [
+        "codex"
+      ],
       "effort": "medium",
       "schema": "review.schema.json",
       "reply_schema": "reply.schema.json",
+      "timeout_s": 1200
+    },
+    "advisor": {
+      "mode": "panel",
+      "providers": [
+        "codex"
+      ],
+      "effort": "high",
+      "template": "advisor.md",
+      "schema": "advisor.schema.json",
+      "timeout_s": 1200
+    },
+    "advisor-deep": {
+      "mode": "panel",
+      "providers": [
+        "codex"
+      ],
+      "effort": "high",
+      "template": "advisor.md",
+      "schema": "advisor.schema.json",
       "timeout_s": 1200
     }
   }

@@ -3,7 +3,8 @@
 
 Commands (each prints one JSON object on stdout):
   so.py check  <role>                                   is any provider of the role usable now?
-  so.py run    <role> --cwd DIR --out F --var K=V ...    fill roles/<role>.md, run it (role's schema)
+  so.py run    <role> --cwd DIR --out F --var K=V ...    fill the role's template, run it (role's schema);
+                                                          a "panel" role runs all its providers in parallel
   so.py reply  <run-file> --out F --var DISPUTES=@file   fill roles/<role>-reply.md, same session
   (--prompt-file F replaces the template; a value of @path reads the value from that file)
 
@@ -14,6 +15,7 @@ Stdlib only. The model is read-only on the reviewed repo; the runner writes only
 caller's choice: keep it outside the repo or git-ignored) and its own state dir.
 """
 import argparse
+import concurrent.futures
 import contextlib
 import fcntl
 import datetime as dt
@@ -398,9 +400,13 @@ def cmd_check(args):
         if status == "ok" and not models:
             status, reason = "unavailable", "no configured model is supported by this CLI version"
         tried.append({"provider": name, "status": status, "reason": reason, "models": models})
-        if status == "ok":
+        if status == "ok" and r.get("mode") != "panel":
             return {"role": args.role, "status": "ok", "provider": name, "model": models[0],
                     "effort": args.effort or r.get("effort", "high"), "reason": reason, "tried": tried}
+    if r.get("mode") == "panel":
+        ok = [t["provider"] for t in tried if t["status"] == "ok"]
+        return {"role": args.role, "status": "ok" if ok else "unavailable", "mode": "panel",
+                "effort": args.effort or r.get("effort", "high"), "panel": ok, "tried": tried}
     return {"role": args.role, "status": "unavailable", "tried": tried,
             "reason": "; ".join(f"{t['provider']}: {t['reason']}" for t in tried)}
 
@@ -432,6 +438,30 @@ def build_prompt(args, template_name):
     return re.sub(r"{{([A-Z_]+)}}", lambda m: values[m.group(1)], text)
 
 
+def run_provider(cfg, name, role, effort, prompt, cwd, schema, timeout):
+    """Try one provider's models in order. Returns (result or None, tried entries)."""
+    ad = adapter_for(cfg, name)
+    started, tried = time.time(), []
+    status, reason = ad.check()
+    if status != "ok":
+        return None, [{"provider": name, "status": status, "reason": reason}]
+    models = models_to_try(ad)
+    if not models:
+        return None, [{"provider": name, "status": "unavailable",
+                       "reason": "no configured model is supported by this CLI version"}]
+    for model in models:
+        res = attempt(lambda m: ad.run(m, effort, prompt, cwd, schema, timeout), model)
+        if res["ok"]:
+            return {"status": "ok", "provider": name, "adapter": ad.cfg["adapter"], "model": model,
+                    "effort": effort, "session": res["session"], "seconds": round(time.time() - started),
+                    "cost_usd": res.get("cost_usd"), "output": res["output"]}, tried
+        tried.append({"provider": name, "model": model, "status": res["kind"], "reason": res["error"]})
+        if res["kind"] != "model":
+            break  # quota or repeated error: give up on this provider
+        mark_model_bad(ad, model, res["error"])
+    return None, tried
+
+
 def cmd_run(args):
     cfg = load_config(args.cwd)
     r = role_cfg(cfg, args.role)
@@ -439,38 +469,39 @@ def cmd_run(args):
     if effort not in EFFORTS:
         raise SystemExit(f"effort must be one of {EFFORTS}")
     schema = os.path.join(SKILL_DIR, "schemas", r["schema"])
-    prompt = build_prompt(args, f"{args.role}.md")
+    prompt = build_prompt(args, r.get("template", f"{args.role}.md"))
     timeout = int(r.get("timeout_s", 1200))
-    started, started_at, tried = time.time(), now_iso(), []
+    started, started_at = time.time(), now_iso()
     providers = [args.provider] if args.provider else r["providers"]
+    base = {"role": args.role, "task": args.task, "cwd": args.cwd, "started_at": started_at}
+
+    if r.get("mode") == "panel":
+        # every provider answers, in parallel; one file holds all answers
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(providers)) as pool:
+            futures = [pool.submit(run_provider, cfg, n, args.role, effort, prompt, args.cwd, schema, timeout)
+                       for n in providers]
+            outcomes = [f.result() for f in futures]
+        answers = [res for res, _ in outcomes if res]
+        missing = [t for res, tried in outcomes if not res for t in tried[-1:]]
+        record = {**base, "status": "ok" if answers else "unavailable", "mode": "panel",
+                  "seconds": round(time.time() - started), "answers": answers, "unavailable": missing}
+        write_json(args.out, record)
+        return {**base, "status": record["status"], "mode": "panel", "seconds": record["seconds"],
+                "answers": [{k: a[k] for k in ("provider", "model", "effort", "seconds", "cost_usd")}
+                            for a in answers],
+                "unavailable": missing}
+
+    tried = []
     for name in providers:
-        ad = adapter_for(cfg, name)
-        status, reason = ad.check()
-        if status != "ok":
-            tried.append({"provider": name, "status": status, "reason": reason})
-            continue
-        models = models_to_try(ad)
-        if not models:
-            tried.append({"provider": name, "status": "unavailable",
-                          "reason": "no configured model is supported by this CLI version"})
-            continue
-        for model in models:
-            res = attempt(lambda m: ad.run(m, effort, prompt, args.cwd, schema, timeout), model)
-            if res["ok"]:
-                record = {"status": "ok", "role": args.role, "provider": name, "adapter": ad.cfg["adapter"],
-                          "model": model, "effort": effort, "session": res["session"], "cwd": args.cwd,
-                          "task": args.task, "started_at": started_at,
-                          "seconds": round(time.time() - started), "cost_usd": res.get("cost_usd"),
-                          "fallback": bool(tried), "tried": tried, "output": res["output"]}
-                write_json(args.out, record)
-                return {k: v for k, v in record.items() if k != "output"} | {
-                    "findings": len(res["output"].get("findings", []))}
-            tried.append({"provider": name, "model": model, "status": res["kind"], "reason": res["error"]})
-            if res["kind"] == "model":
-                mark_model_bad(ad, model, res["error"])
-                continue
-            break  # quota or repeated error: next provider
-    record = {"status": "unavailable", "role": args.role, "task": args.task, "tried": tried,
+        res, t = run_provider(cfg, name, args.role, effort, prompt, args.cwd, schema, timeout)
+        tried += t
+        if res:
+            record = {**base, **res, "seconds": round(time.time() - started),
+                      "fallback": bool(tried), "tried": tried}
+            write_json(args.out, record)
+            return {k: v for k, v in record.items() if k != "output"} | {
+                "findings": len(res["output"].get("findings", []))}
+    record = {**base, "status": "unavailable", "tried": tried,
               "reason": "; ".join(f"{t['provider']}: {t['reason']}" for t in tried)}
     write_json(args.out, record)
     return record
@@ -478,12 +509,12 @@ def cmd_run(args):
 
 def cmd_reply(args):
     run = read_json(args.run_file, None)
-    if not run or run.get("status") != "ok" or not run.get("session"):
+    if not run or run.get("status") != "ok" or not run.get("session"):  # panel runs have no reply
         raise SystemExit("run file has no usable session")
     cfg = load_config(run["cwd"])
     ad = adapter_for(cfg, run["provider"])
     r = role_cfg(cfg, run["role"])
-    prompt = build_prompt(args, f"{run['role']}-reply.md")
+    prompt = build_prompt(args, r.get("reply_template", f"{run['role']}-reply.md"))
     status, reason = ad.check()
     if status != "ok":
         record = {"status": "failed", "provider": run["provider"], "model": run["model"],
