@@ -1,6 +1,8 @@
 # Advisor Prompt Template
 
-Use this template when consulting the advisor (see `SKILL.md` for when).
+Use this template when consulting the advisor (see `SKILL.md` for when). The brief below — the part
+from **Decision** to **Constraints** — is also the `BRIEF` the panel gets: write it to the brief file
+once and use it for both steps.
 
 **Dispatch:** Agent tool, `subagent_type: advisor`. Do not pass `model` or `effort` — a value on the
 call overrides the agent file. The agent file (`agents/advisor.md`) sets Opus at `max` effort and
@@ -25,4 +27,6 @@ Agent tool (subagent_type: advisor):
 
     **Constraints (cannot change):**
     [USER TECHNICAL NOTES, BINDING REQUIREMENTS, ADR GUARDS — or "none"]
+
+    **Panel answers:** [PATH TO THE PANEL FILE — or omit this line when no panel ran]
 ```

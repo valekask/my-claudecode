@@ -155,18 +155,19 @@ An **independent, deeper read on one hard decision** before the author commits t
 - **Triggers** (from a review of recent tasks where spec/plan decisions caused rework) - failure / invalid-input / state-lifecycle decisions (above all a fallback that fails open), the author's own hedge ("known risk… if", "accepted", "no precedent"), `unconfirmed` calls on user-visible behaviour, a named risk only partly covered, a shared-library edit for one consumer; plus one pre-mortem before the gate. **Not** the approach choice when precedent settles it - that never failed
 - **Returns** premise check, recommendation, confidence, as many cited reasons as needed, main risk, what was missed, needs-human. Max 3 consults per phase
 - **No artifact** - the answer goes back to the caller; its trace is "settled by: advisor" in the Decisions section, or `unconfirmed` + the objection when the author overrules it
+- **Panel of other providers** - before the Opus advisor answers, the same brief goes to models of other providers through `second-opinion` (Codex for a consult while writing; Codex + Fable for the pre-mortem and direct calls). The Opus advisor forms its own view first, then judges the panel and adds a **Panel** line (who agrees, who differs). A split panel reaches the human gate as an `unconfirmed` objection. No panel available → a plain Opus advisor, as before
 - Called by `brainstorming` and `writing-plans`; also directly as `/advisor <decision>`
 - **Split** - the skill holds the caller's side (triggers, brief, what to do with the answer); the agent holds the advisor's side (how to work, answer shape, model, effort, tools)
 
 #### `second-opinion`
 
-**A read from a model of another provider or tier** (Codex, Fable, …), with the calling Claude session owning the result. One runner (`scripts/so.py`) knows each CLI, its models, effort and budget; roles (`reviewer` now, `advisor` and a council later) are just a prompt template + a JSON schema.
+**A read from a model of another provider or tier** (Codex, Fable, …), with the calling Claude session owning the result. One runner (`scripts/so.py`) knows each CLI, its models, effort and budget; roles (`reviewer`, and `advisor` / `advisor-deep` as a parallel **panel**) are just a prompt template + a JSON schema.
 
 - **Budget-aware** - `check` never makes a paid call: Codex is refused when its saved 5-hour / weekly quota is over the cap; a `claude -p` provider (Fable) has a daily USD cap from the runner's own spend log, and each call gets `--max-budget-usd` = what is left
 - **Fallback** - model → next model (unsupported), provider → next provider (quota / budget / repeated error), nothing left → `unavailable` with every reason
 - **Claude owns every finding** - each claim is checked in the code (confirmed / duplicate / rejected); what Claude cannot confirm is disputed once, in the same model session; its source tag and the ledger counts stay in `review.md`, so you can later see how much each model found
 - **Config, not code** - `defaults.json`, then `~/.claude/second-opinion.json`, then `<repo>/.claude/second-opinion.json`
-- Called by `polish` (role `reviewer`); directly as `/second-opinion check`
+- Called by `polish` (role `reviewer`) and `advisor` (panel roles); directly as `/second-opinion check`
 
 #### `subagent-driven-development`
 
