@@ -3,7 +3,8 @@
 
   result.py init <scenarios.json> --out <dir> [--target <name>] [--origin <url>]
                  [--evidence none|fail|full] [--preflight <json file | ->]
-  result.py finalize <result.json> [--no-files]      counts + verdict + summary + finished, then validate
+  result.py finalize <result.json> [--no-files]      counts + verdict + summary + finished, validated
+                                                     before it is written
   result.py validate <result.json> [--no-files]
 
 init writes <dir>/<base>-smoke-result.json (<base> = the scenario file name without
@@ -12,8 +13,20 @@ it runs. --preflight takes a stop record {"status", "message", "fix"} (from pref
 login.py --json): on a non-OK status every scenario is `blocked` with reason "preflight".
 login.py codes map to the preflight codes: REFUSED → LOGIN_REFUSED, MANUAL_NEEDED → LOGIN_FAILED.
 
-Roll-up: verdict `blocked` when preflight is not OK; else `fail` when any scenario fails; else
-`blocked` when any is blocked; else `pass` (skipped and known allowed).
+Roll-up: verdict `blocked` when preflight is not OK or there are no scenarios; else `fail` when any
+scenario fails; else `blocked` when any is blocked; else `pass` (skipped and known allowed).
+
+finalize validates the new result before it writes it; an invalid result is written with verdict
+`blocked` (summary "blocked — invalid result …"), so a stale or wrong `pass` never stays on disk.
+validate checks the result against its scenario file (`scenarios_file`, relative to the result), which
+must exist and be valid JSON: the same ids, and per scenario the same title, actor, expected, covers,
+role, permissions and target; `declined_ac` unchanged; and, when init recorded it, the same file
+content (`scenarios_sha256`). A login failure in `auth` or a known profile mismatch must have stopped
+the run (preflight not OK).
+
+Cross-server scenarios (a scenario with its own `target`): init copies the target into the row, and the
+actor key in `auth` and `environment.identity` is `<server>.<actor>` for them (plain `<actor>` for the
+run's target), so the same actor name on two servers never shares one record.
 
 Identity (D37), optional keys, still format 1:
   environment.identity.<actor> = {"permissions": [..] | null, "roles"?: [..], "error"?: "…"}
@@ -24,17 +37,22 @@ Identity (D37), optional keys, still format 1:
 A scenario whose `permissions` disagree with its actor's live permissions and that has no role_note
 is a WARN.
 
+Failure objects hold only step, step_text, selector, url, console, requests (D32); failure.url has no
+query string, and a console line or a URL that carries a code, a token, a state or a bearer is an ERROR.
+
 validate prints `OK <file>: <summary>` or `ERROR …` lines (+ `WARN …`). Exit 0 valid, 1 invalid,
 2 unreadable. Unknown top-level keys (for example `tree`) are allowed: consumers ignore them.
 """
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import re
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 STATUSES = ("pass", "fail", "blocked", "skipped", "known")
 LEVELS = ("none", "fail", "full")
@@ -43,10 +61,13 @@ PREFLIGHT_CODES = {"OK", "NO_PROJECT", "BAD_CONFIG", "NO_SERVER", "NO_CREDS", "U
 LOGIN_TO_PREFLIGHT = {"REFUSED": "LOGIN_REFUSED", "MANUAL_NEEDED": "LOGIN_FAILED"}
 AUTH_CODES = {"REUSED", "LOGGED_IN", "REFUSED", "LOGIN_FAILED", "MANUAL_NEEDED", "UNREACHABLE",
               "NO_CREDS", "NOT_USED"}
+AUTH_OK = {"REUSED", "LOGGED_IN", "NOT_USED"}
 FAILURE_KEYS = ("step", "step_text", "selector", "url", "console", "requests")
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 SENSITIVE = re.compile(r"[?&#;](code|token|access_token|id_token|refresh_token|state|session_state|"
                        r"password|passwd|pwd|secret|api_key|apikey|sid)=", re.I)
+SECRET_TEXT = re.compile(SENSITIVE.pattern + r"|\bBearer\s+[\w.~+/=-]{8,}|\beyJ[\w-]{8,}\.[\w-]{8,}", re.I)
+SAME_AS_SOURCE = ("title", "actor", "expected", "covers", "role", "permissions", "target")
 REQUIRED = ("format", "id", "scenarios_file", "verdict", "summary", "preflight", "target", "auth",
             "evidence_level", "counts", "scenarios", "declined_ac", "created", "also_noticed",
             "live_fallbacks", "videos", "started", "finished")
@@ -63,17 +84,32 @@ def empty_failure():
 # ---------------------------------------------------------------- roll-up
 
 
+def _list(v):
+    return v if isinstance(v, list) else []
+
+
 def tally(doc):
     counts = {k: 0 for k in STATUSES}
-    for s in doc.get("scenarios") or []:
-        if isinstance(s, dict) and s.get("status") in counts:
+    for s in _list(doc.get("scenarios")):
+        if isinstance(s, dict) and isinstance(s.get("status"), str) and s["status"] in counts:
             counts[s["status"]] += 1
     return counts
 
 
+def actor_key(s, main_target=None):
+    """The key of a scenario's actor in `auth` and `environment.identity`: `<server>.<actor>` for a
+    scenario with its own target (another server), else `<actor>`. None when the actor is not text."""
+    actor = s.get("actor") if isinstance(s, dict) else None
+    if not isinstance(actor, str):
+        return None
+    t = s.get("target")
+    return f"{t}.{actor}" if isinstance(t, str) and t and t != main_target else actor
+
+
 def roll_up(doc):
     counts = tally(doc)
-    if (doc.get("preflight") or {}).get("status", "OK") != "OK":
+    pf = doc.get("preflight", {})
+    if not isinstance(pf, dict) or pf.get("status", "OK") != "OK" or not _list(doc.get("scenarios")):
         verdict = "blocked"
     elif counts["fail"]:
         verdict = "fail"
@@ -95,7 +131,8 @@ def result_path(scenarios_path, out_dir):
 
 
 def init(scenarios_path, out_dir, target=None, origin=None, evidence="fail", preflight=None):
-    sc = json.loads(Path(scenarios_path).read_text())
+    raw = Path(scenarios_path).read_bytes()
+    sc = json.loads(raw)
     out = result_path(scenarios_path, out_dir)
     out.parent.mkdir(parents=True, exist_ok=True)
     pf = {"status": "OK", "message": None, "fix": None}
@@ -111,7 +148,7 @@ def init(scenarios_path, out_dir, target=None, origin=None, evidence="fail", pre
             "reason": "preflight" if stopped else "not run",
             "expected": s.get("expected"), "actual": None,
             "failure": empty_failure(), "evidence": []}
-        for k in ("role", "permissions"):
+        for k in ("role", "permissions", "target"):
             if k in s:
                 row[k] = s[k]
         scenarios.append(row)
@@ -119,6 +156,7 @@ def init(scenarios_path, out_dir, target=None, origin=None, evidence="fail", pre
         "format": 1,
         "id": sc.get("id"),
         "scenarios_file": os.path.relpath(Path(scenarios_path).resolve(), out.parent.resolve()),
+        "scenarios_sha256": hashlib.sha256(raw).hexdigest(),
         "verdict": "blocked",
         "summary": "",
         "preflight": pf,
@@ -137,8 +175,16 @@ def init(scenarios_path, out_dir, target=None, origin=None, evidence="fail", pre
         "finished": now() if stopped else None,
     }
     doc["counts"], doc["verdict"], doc["summary"] = roll_up(doc)
-    out.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+    write_json(out, doc)
     return out, doc
+
+
+def write_json(path, doc):
+    """Write through a temp file + rename: a reader never sees a half-written result."""
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+    os.replace(tmp, path)
 
 
 # ---------------------------------------------------------------- validate
@@ -158,13 +204,15 @@ def _iso(v):
         return False
 
 
-def _check_url(where, url, errs):
+def _check_url(where, url, errs, query=True):
     if url is None:
         return
     if not isinstance(url, str):
         errs.append(f"{where}: must be a string or null")
-    elif SENSITIVE.search(url):
+    elif SECRET_TEXT.search(url):
         errs.append(f"{where}: carries a secret-like query value (code=/token=/state=…); drop the query")
+    elif not query and urlsplit(url).query:
+        errs.append(f"{where}: no query string in a failure (D32); keep scheme, host, path and hash")
 
 
 def _check_evidence(where, items, base, check_files, errs):
@@ -204,9 +252,12 @@ def _check_failure(where, f, errs):
     for k in FAILURE_KEYS:
         if k not in f:
             errs.append(f"{where}.{k}: missing (use null or [])")
+    extra = sorted(str(k) for k in set(f) - set(FAILURE_KEYS))
+    if extra:
+        errs.append(f"{where}: only {', '.join(FAILURE_KEYS)} are allowed (no headers or bodies): {extra}")
     if f.get("step") is not None and not isinstance(f["step"], int):
         errs.append(f"{where}.step: must be a step number or null")
-    _check_url(f"{where}.url", f.get("url"), errs)
+    _check_url(f"{where}.url", f.get("url"), errs, query=False)
     con = f.get("console", [])
     if not isinstance(con, list):
         errs.append(f"{where}.console: must be a list")
@@ -216,6 +267,9 @@ def _check_failure(where, f, errs):
         for i, line in enumerate(con):
             if not isinstance(line, str) or len(line) > 300:
                 errs.append(f"{where}.console[{i}]: must be a string of max 300 chars")
+            elif SECRET_TEXT.search(line):
+                errs.append(f"{where}.console[{i}]: carries a secret-like value (code=/token=/Bearer …); "
+                            "cut it from the line")
     req = f.get("requests", [])
     if not isinstance(req, list):
         errs.append(f"{where}.requests: must be a list")
@@ -271,7 +325,7 @@ def _check_identity(ident, errs):
     return live
 
 
-def _check_role(w, s, identity, errs, warns):
+def _check_role(w, s, identity, errs, warns, key):
     if "role" in s and not _text(s["role"]):
         errs.append(f"{w}.role: must be a non-empty string")
     if "role_note" in s and not _text(s["role_note"]):
@@ -280,7 +334,7 @@ def _check_role(w, s, identity, errs, warns):
     if "permissions" in s and not (isinstance(perms, dict) and all(isinstance(v, bool) for v in perms.values())):
         errs.append(f'{w}.permissions: must be an object {{"PERM_X": true|false}}')
         return
-    live = identity.get(s.get("actor"))
+    live = identity.get(key) if key else None
     if perms and live is not None and s.get("status") in ("pass", "fail", "known") and not _text(s.get("role_note")):
         wrong = [p for p, want in sorted(perms.items()) if (p in live) != want]
         if wrong:
@@ -288,7 +342,7 @@ def _check_role(w, s, identity, errs, warns):
                          f"and judge by the live permissions")
 
 
-def validate(doc, base, check_files=True, scenarios_doc=None):
+def validate(doc, base, check_files=True, scenarios_doc=None, scenarios_sha=None):
     errs, warns = [], []
     if not isinstance(doc, dict):
         return ["$: the file must hold one JSON object"], warns
@@ -309,12 +363,13 @@ def validate(doc, base, check_files=True, scenarios_doc=None):
     if not isinstance(pf, dict) or not {"status", "message", "fix"} <= pf.keys():
         errs.append("$.preflight: must be {status, message, fix}")
     else:
-        if pf["status"] not in PREFLIGHT_CODES:
+        if not isinstance(pf["status"], str) or pf["status"] not in PREFLIGHT_CODES:
             errs.append(f"$.preflight.status: unknown code {pf['status']!r}")
         stopped = pf["status"] != "OK"
         if stopped and not (_text(pf.get("message")) and _text(pf.get("fix"))):
             errs.append("$.preflight: a stop needs a message and one fix line")
     t = doc.get("target")
+    main_target = t.get("name") if isinstance(t, dict) else None
     if not isinstance(t, dict) or "name" not in t or "origin" not in t:
         errs.append("$.target: must be {name, origin}")
     elif t.get("origin") is not None and not re.match(r"^https?://[^/?#]+$", str(t["origin"])):
@@ -324,12 +379,27 @@ def validate(doc, base, check_files=True, scenarios_doc=None):
         errs.append("$.auth: must be an object actor → status")
     else:
         for actor, st in auth.items():
-            if st not in AUTH_CODES:
+            if not isinstance(st, str) or st not in AUTH_CODES:
                 errs.append(f"$.auth.{actor}: unknown status {st!r}")
+            elif st not in AUTH_OK and not stopped:
+                errs.append(f"$.auth.{actor}: {st} is a stop — re-init with --preflight <the login json> "
+                            "(every scenario blocked)")
     env = doc.get("environment")
     if env is not None and not isinstance(env, dict):
         errs.append("$.environment: must be an object")
-    identity = _check_identity((env or {}).get("identity") if isinstance(env, dict) else None, errs)
+    env = env if isinstance(env, dict) else {}
+    identity = _check_identity(env.get("identity"), errs)
+    live_p, want_p = env.get("profiles"), env.get("profiles_expected")
+    ran = any(isinstance(s, dict) and s.get("status") in ("pass", "fail", "known") for s in _list(doc.get("scenarios")))
+    if isinstance(want_p, list) and want_p and ran and not stopped:
+        if not isinstance(live_p, list):
+            errs.append("$.environment.profiles: not recorded, but profiles are expected — read them, or stop "
+                        "with PROFILE_MISMATCH when they cannot be read")
+        else:
+            missing = sorted({str(x) for x in want_p} - {str(x) for x in live_p})
+            if missing:
+                errs.append(f"$.environment.profiles: expected {missing} not live — a PROFILE_MISMATCH stop, "
+                            "not a run")
     for k in ("started", "finished"):
         if k == "finished" and doc.get(k) is None:
             warns.append("$.finished: not set yet (run finalize)")
@@ -362,7 +432,9 @@ def validate(doc, base, check_files=True, scenarios_doc=None):
         _check_url(f"{w}.url", s.get("url"), errs)
         if "covers" in s and not (isinstance(s["covers"], list) and all(_text(x) for x in s["covers"])):
             errs.append(f"{w}.covers: must be a list of strings")
-        _check_role(w, s, identity, errs, warns)
+        if "target" in s and not _text(s["target"]):
+            errs.append(f"{w}.target: must be a server name or URL")
+        _check_role(w, s, identity, errs, warns, actor_key(s, main_target))
         if st in ("pass", "fail", "known"):
             for k in ("expected", "actual"):
                 if not _text(s.get(k)):
@@ -394,15 +466,17 @@ def validate(doc, base, check_files=True, scenarios_doc=None):
     if _text(doc.get("summary")) and not doc["summary"].startswith(verdict):
         errs.append("$.summary: must start with the verdict (run finalize)")
 
+    if not scs and isinstance(doc.get("scenarios"), list):
+        errs.append("$.scenarios: empty — nothing was verified (an all-declined scenario file is not run)")
     for k in ("declined_ac", "created", "also_noticed", "live_fallbacks", "videos"):
         if k in doc and not isinstance(doc[k], list):
             errs.append(f"$.{k}: must be a list")
-    for i, c in enumerate(doc.get("created") or []):
+    for i, c in enumerate(_list(doc.get("created"))):
         if not isinstance(c, dict) or not _text(c.get("what")) or not _text(c.get("name")):
             errs.append(f"$.created[{i}]: must be {{what, name, url?}}")
         else:
             _check_url(f"$.created[{i}].url", c.get("url"), errs)
-    noticed = doc.get("also_noticed") or []
+    noticed = _list(doc.get("also_noticed"))
     if noticed and level != "full":
         warns.append("$.also_noticed: only collected at evidence level full")
     if len(noticed) > 5:
@@ -412,53 +486,95 @@ def validate(doc, base, check_files=True, scenarios_doc=None):
             errs.append(f"$.also_noticed[{i}]: must be {{id, note, where, evidence}}")
         else:
             _check_evidence(f"$.also_noticed[{i}].evidence", n.get("evidence", []), base, check_files, errs)
-    for i, v in enumerate(doc.get("videos") or []):
+    for i, v in enumerate(_list(doc.get("videos"))):
         f = v.get("file") if isinstance(v, dict) else v
         if not _text(f):
             errs.append(f"$.videos[{i}]: must name a file")
         elif check_files and not (base / f).is_file():
             errs.append(f"$.videos[{i}]: not found: {f}")
 
-    if scenarios_doc is not None:
-        want = [s.get("id") for s in scenarios_doc.get("scenarios") or [] if isinstance(s, dict)]
+    if isinstance(scenarios_doc, dict):
+        src = {s.get("id"): s for s in _list(scenarios_doc.get("scenarios"))
+               if isinstance(s, dict) and _text(s.get("id"))}
+        want = list(src)
         missing = [x for x in want if x not in ids]
         extra = [x for x in ids if x not in want]
         if missing:
             errs.append(f"$.scenarios: missing scenarios from the scenario file: {', '.join(missing)}")
         if extra:
             errs.append(f"$.scenarios: ids not in the scenario file: {', '.join(extra)}")
+        for i, s in enumerate(scs):
+            if not isinstance(s, dict) or not _text(s.get("id")) or s["id"] not in src:
+                continue
+            changed = [k for k in SAME_AS_SOURCE if _differs(k, s, src[s["id"]])]
+            if changed:
+                errs.append(f"$.scenarios[{i}] ({s['id']}): {', '.join(changed)} differ from the scenario file "
+                            "— the result must describe the scenario that was reviewed")
         if (scenarios_doc.get("declined_ac") or []) != (doc.get("declined_ac") or []):
             errs.append("$.declined_ac: must be the scenario file's declined_ac, unchanged")
+        if scenarios_sha and _text(doc.get("scenarios_sha256")) and doc["scenarios_sha256"] != scenarios_sha:
+            errs.append("$.scenarios_sha256: the scenario file changed after this run started — run it again")
     return errs, warns
+
+
+def _differs(k, row, src):
+    """True when a result row changed a field the reviewed scenario fixed. `expected` and `covers` may be
+    left out of a row (nothing is claimed then); every other field must match when either side has it."""
+    if k in ("expected", "covers") and k not in row:
+        return False
+    if k == "covers":
+        return list(row.get(k) or []) != list(src.get(k) or [])
+    return (k in row or k in src) and row.get(k) != src.get(k)
+
+
+def load_scenarios(path, doc):
+    """The scenario file a result names. → (scenarios doc | None, problem | None, sha256 | None)"""
+    if not isinstance(doc, dict) or not _text(doc.get("scenarios_file")):
+        return None, "$.scenarios_file: missing", None
+    sp = Path(path).parent / doc["scenarios_file"]
+    try:
+        raw = sp.read_bytes()
+    except OSError:
+        return None, f"$.scenarios_file: not found: {sp}", None
+    try:
+        sc = json.loads(raw)
+    except ValueError:
+        return None, f"$.scenarios_file: not valid JSON: {sp}", None
+    if not isinstance(sc, dict):
+        return None, f"$.scenarios_file: must hold one JSON object: {sp}", None
+    return sc, None, hashlib.sha256(raw).hexdigest()
 
 
 def load_pair(path):
     path = Path(path)
     doc = json.loads(path.read_text())
-    sc = None
-    if isinstance(doc, dict) and _text(doc.get("scenarios_file")):
-        sp = path.parent / doc["scenarios_file"]
-        if sp.is_file():
-            try:
-                sc = json.loads(sp.read_text())
-            except ValueError:
-                sc = None
-    return doc, sc
+    return doc, load_scenarios(path, doc)[0]
 
 
-def report(path, check_files):
-    try:
-        doc, sc = load_pair(path)
-    except (OSError, ValueError) as e:
-        print(f"ERROR {path}: cannot read JSON: {e}")
-        return 2
-    errs, warns = validate(doc, Path(path).parent, check_files, sc)
-    if sc is None:
-        warns.append("$.scenarios_file: not found next to the result; ids and declined_ac not cross-checked")
+def check(path, doc, check_files):
+    """validate() plus the scenario file: a result that cannot be compared with it is invalid."""
+    sc, problem, digest = load_scenarios(path, doc)
+    errs, warns = validate(doc, Path(path).parent, check_files, sc, digest)
+    if problem:
+        errs.append(f"{problem} — the result cannot be checked against the reviewed scenarios")
+    return errs, warns
+
+
+def _print(errs, warns):
     for e in errs:
         print(f"ERROR {e}")
     for w in warns:
         print(f"WARN {w}")
+
+
+def report(path, check_files):
+    try:
+        doc = json.loads(Path(path).read_text())
+    except (OSError, ValueError) as e:
+        print(f"ERROR {path}: cannot read JSON: {e}")
+        return 2
+    errs, warns = check(path, doc, check_files)
+    _print(errs, warns)
     if errs:
         return 1
     print(f"OK {path}: {doc['summary']}")
@@ -466,13 +582,30 @@ def report(path, check_files):
 
 
 def finalize(path, check_files):
+    """Roll up, validate the candidate, then write it. Invalid → written as blocked, exit 1."""
     path = Path(path)
-    doc = json.loads(path.read_text())
+    try:
+        doc = json.loads(path.read_text())
+    except (OSError, ValueError) as e:
+        print(f"ERROR {path}: cannot read JSON: {e}")
+        return 2
+    if not isinstance(doc, dict):
+        print(f"ERROR {path}: the file must hold one JSON object")
+        return 1
     doc["counts"], doc["verdict"], doc["summary"] = roll_up(doc)
     if not doc.get("finished"):
         doc["finished"] = now()
-    path.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
-    return report(path, check_files)
+    errs, warns = check(path, doc, check_files)
+    if errs:
+        doc["verdict"] = "blocked"
+        doc["summary"] = f"blocked — invalid result ({len(errs)} error{'s' if len(errs) != 1 else ''}); " \
+                         "fix them and run result.py finalize again"
+    write_json(path, doc)
+    _print(errs, warns)
+    if errs:
+        return 1
+    print(f"OK {path}: {doc['summary']}")
+    return 0
 
 
 def main(argv=None):

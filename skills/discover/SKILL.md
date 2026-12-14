@@ -115,8 +115,9 @@ session. It returns per check:
 (`assets/discovery/*.png`).
 
 **Storybook:** when a story fits, serve it with the command/port from the app-map (or the project's
-Storybook target), point the checker at the story URL, and stop the serve when done. Storybook needs
-no backend and no login, so it doesn't compete with an app serve.
+Storybook target), point the checker at the story URL with **Server + actor: `none (Storybook)`**,
+and stop the serve when done. Storybook needs no backend and no login, so it doesn't compete with an
+app serve, and the checker skips preflight and login for it.
 
 ### 4 — Confirm (full mode only)
 For each observed behaviour — and each check the browser couldn't reach — consult the sources that

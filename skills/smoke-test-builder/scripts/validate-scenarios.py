@@ -10,7 +10,8 @@ Shape:
     "source": "FNA-15986 spec AC-1..AC-6",         optional: where the scenarios came from
     "target": "dev1",                              required: a servers.toml name, or a URL
     "profiles": ["sso-stateless"],                 optional: the runner stops when one is not live
-    "scenarios": [                                 required, at least one
+    "scenarios": [                                 required, at least one — or empty when every AC is
+                                                   declined (an all-declined record: nothing to run)
       { "id": "S1", "title": "…", "actor": "admin", "route": "/users",
         "covers": ["AC-1"],                        optional
         "role": "admin",                           optional: the product role the scenario is written for
@@ -30,7 +31,8 @@ each actor is listed under [<server>.actors], and — for a scenario with `permi
 has [identity] — that the actor's cached live permissions match them (warnings only; needs the
 drive-browser skill; the cache is written by drive-browser's login.py).
 
-Prints `OK <file>: <n> scenarios, <m> declined` or one `ERROR <where>: <what>` line per problem,
+Prints `OK <file>: <n> scenarios, <m> declined` (+ "— all AC declined, nothing to run" for an
+all-declined record) or one `ERROR <where>: <what>` line per problem,
 plus `WARN …` lines. Exit 0 = valid, 1 = invalid, 2 = cannot read the file.
 """
 
@@ -77,9 +79,11 @@ def validate(doc):
 
     covered = set()
     scs = doc.get("scenarios")
-    if "scenarios" in doc and (not isinstance(scs, list) or not scs):
-        errs.append("$.scenarios: must be a non-empty list")
+    if "scenarios" in doc and not isinstance(scs, list):
+        errs.append("$.scenarios: must be a list")
         scs = []
+    elif "scenarios" in doc and not scs and not doc.get("declined_ac"):
+        errs.append("$.scenarios: empty — write at least one scenario, or decline every AC in declined_ac")
     seen = set()
     for i, s in enumerate(scs or []):
         w = f"$.scenarios[{i}]"
@@ -219,7 +223,8 @@ def main(argv=None):
         return 1
     n = len(doc["scenarios"])
     m = len(doc.get("declined_ac") or [])
-    print(f"OK {a.file}: {n} scenario{'s' if n != 1 else ''}, {m} declined")
+    tail = " — all AC declined, nothing to run" if n == 0 else ""
+    print(f"OK {a.file}: {n} scenario{'s' if n != 1 else ''}, {m} declined{tail}")
     return 0
 
 

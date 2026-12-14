@@ -81,7 +81,7 @@ class ResultTest(unittest.TestCase):
         del s2["reason"]
         s3.update(status="skipped", reason="needs a delete — asked, not confirmed (D18)")
         del s3["failure"]
-        doc["created"] = [{"what": "user", "name": "agent-u-1", "url": "https://dev1.example.test/users"}]
+        doc["created"] = [{"what": "workspace", "name": "agent-ws-1", "url": "https://dev1.example.test/workspaces"}]
         path.write_text(json.dumps(doc))
         return path
 
@@ -171,6 +171,9 @@ class ResultTest(unittest.TestCase):
         rc, out = quiet(result.finalize, path, True)
         self.assertEqual(rc, 1)
         self.assertIn("not found: assets/smoke/S2-loop.png", out)
+        self.assertEqual(json.loads(path.read_text())["verdict"], "blocked")  # invalid → never left as is
+        rc, out = quiet(result.finalize, path, False)
+        self.assertEqual(rc, 0, out)
         rc, out = quiet(result.report, path, False)
         self.assertEqual(rc, 0, out)
 
@@ -236,7 +239,7 @@ class ResultTest(unittest.TestCase):
         self.assertIn("GET /rest/user/current", html)     # failure detail
         self.assertIn('class="box"', html)                # region overlay
         self.assertIn("needs email", html)                # declined AC
-        self.assertIn("agent-u-1", html)                  # created
+        self.assertIn("agent-ws-1", html)                 # created
         self.assertIn("https://tracker.example.test/FNA-1", html)
         self.assertNotIn("soramaki", html)
 
@@ -259,6 +262,164 @@ class ResultTest(unittest.TestCase):
         self.assertIn('<span class="perm-diff"><code>PERM_USER_INVITE</code> yes — live no</span>', html)
         self.assertIn("<code>PERM_DOWNLOAD</code> yes,", html)  # matches live: not marked
         self.assertIn("<strong>Role note:</strong> admin on dev1 lacks PERM_USER_INVITE live", html)
+
+    def test_finalize_never_leaves_an_invalid_pass_on_disk(self):
+        # F7: a typo status was ignored by the tally, finalize wrote pass, then validation failed
+        path = self.filled()
+        doc = json.loads(path.read_text())
+        doc["scenarios"][1].update(status="failed")
+        doc["scenarios"][2].update(status="pass", actual="Delete is visible.")
+        path.write_text(json.dumps(doc))
+        rc, out = quiet(result.finalize, path, True)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("status: must be one of", out)
+        doc = json.loads(path.read_text())
+        self.assertEqual(doc["verdict"], "blocked")
+        self.assertTrue(doc["summary"].startswith("blocked — invalid result"))
+        self.assertFalse(list(self.out.glob(".*.tmp")))  # the write went through a renamed temp file
+
+    def test_missing_or_broken_scenario_file_is_an_error(self):
+        # F8: the result must be checked against the reviewed scenarios
+        path = self.filled()
+        quiet(result.finalize, path, True)
+        self.sc.write_text("{not json")
+        rc, out = quiet(result.report, path, True)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("scenarios_file: not valid JSON", out)
+        self.sc.unlink()
+        rc, out = quiet(result.finalize, path, True)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("scenarios_file: not found", out)
+        self.assertEqual(json.loads(path.read_text())["verdict"], "blocked")
+
+    def test_empty_run_is_never_a_pass(self):
+        # F8 / F23: a file with no scenarios (all AC declined) gives no browser verdict
+        self.sc.write_text(json.dumps({**SCENARIOS, "scenarios": []}))
+        path, doc = result.init(self.sc, self.out)
+        self.assertEqual(doc["verdict"], "blocked")
+        rc, out = quiet(result.finalize, path, True)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("$.scenarios: empty", out)
+        self.assertEqual(result.roll_up({"preflight": {"status": "OK"}, "scenarios": []})[1], "blocked")
+
+    def test_result_must_describe_the_reviewed_scenarios(self):
+        # F14: same id, other actor / covers / expected → the AC ledger would credit an untested AC
+        path = self.filled()
+        quiet(result.finalize, path, True)
+        doc = json.loads(path.read_text())
+        doc["scenarios"][0].update(actor="user", covers=["AC-1", "AC-2"])
+        doc["scenarios"][1]["expected"] = "Anything."
+        errs, _ = result.validate(doc, path.parent, True, SCENARIOS)
+        joined = "\n".join(errs)
+        self.assertIn("(S1): actor, covers differ from the scenario file", joined)
+        self.assertIn("(S2): expected differ from the scenario file", joined)
+        # a regenerated scenario file (same ids) is caught by the fingerprint init recorded
+        doc = json.loads(path.read_text())
+        self.assertEqual(len(doc["scenarios_sha256"]), 64)
+        self.sc.write_text(json.dumps(SCENARIOS, indent=1))
+        rc, out = quiet(result.report, path, True)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("scenario file changed after this run started", out)
+
+    def test_login_failure_or_profile_mismatch_cannot_pass(self):
+        # F15
+        path = self.filled()
+        quiet(result.finalize, path, True)
+        doc = json.loads(path.read_text())
+        doc["auth"]["admin"] = "REFUSED"
+        doc["environment"]["profiles"] = ["a"]
+        errs, _ = result.validate(doc, path.parent, True, SCENARIOS)
+        joined = "\n".join(errs)
+        self.assertIn("$.auth.admin: REFUSED is a stop", joined)
+        self.assertIn("expected ['b'] not live", joined)
+        doc["environment"]["profiles"] = None
+        errs, _ = result.validate(doc, path.parent, True, SCENARIOS)
+        self.assertTrue(any("environment.profiles: not recorded" in e for e in errs), errs)
+        doc["auth"]["admin"] = "NOT_USED"
+        doc["environment"]["profiles"] = ["b", "a", "c"]  # extra live profiles are fine
+        self.assertEqual(result.validate(doc, path.parent, True, SCENARIOS)[0], [])
+
+    def test_failure_carries_no_query_string_headers_or_secrets(self):
+        # F16
+        path = self.filled()
+        quiet(result.finalize, path, True)
+        doc = json.loads(path.read_text())
+        f = doc["scenarios"][1]["failure"]
+        f["url"] = "https://dev1.example.test/workspaces?tab=2"
+        f["console"] = ["GET https://dev1.example.test/cb?code=abc 400", "auth: Bearer abcdefghijklmnop",
+                        "token eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0"]
+        f["headers"] = {"Cookie": "s"}
+        errs, _ = result.validate(doc, path.parent, True, SCENARIOS)
+        joined = "\n".join(errs)
+        self.assertIn("failure.url: no query string in a failure", joined)
+        for i in range(3):
+            self.assertIn(f"failure.console[{i}]: carries a secret-like value", joined)
+        self.assertIn("(no headers or bodies): ['headers']", joined)
+        f.update(url="https://dev1.example.test/#/ws/x", console=["ERROR 401 /rest/user/current (x60)"])
+        del f["headers"]
+        self.assertEqual(result.validate(doc, path.parent, True, SCENARIOS)[0], [])
+
+    def test_malformed_values_give_errors_not_a_crash(self):
+        # F25
+        path = self.filled()
+        quiet(result.finalize, path, True)
+        doc = json.loads(path.read_text())
+        doc["preflight"]["status"] = ["OK"]
+        doc["auth"]["admin"] = ["LOGGED_IN"]
+        doc["scenarios"][0]["status"] = ["pass"]
+        doc["scenarios"][1]["actor"] = ["user"]
+        doc["created"], doc["also_noticed"], doc["videos"] = 5, 7, 9
+        errs, _ = result.validate(doc, path.parent, True, SCENARIOS)
+        joined = "\n".join(errs)
+        self.assertIn("$.preflight.status: unknown code ['OK']", joined)
+        self.assertIn("$.auth.admin: unknown status ['LOGGED_IN']", joined)
+        self.assertIn("(S1).status: must be one of", joined)
+        self.assertIn("$.created: must be a list", joined)
+        self.assertEqual(result.roll_up(doc)[1], "blocked")
+        self.assertEqual(result.validate(["x"], path.parent)[0], ["$: the file must hold one JSON object"])
+
+    def test_same_actor_name_on_two_servers_keeps_two_identities(self):
+        # F13: S2 runs on dev3 with its own target; its identity is dev3.user, not dev1's user
+        sc = json.loads(self.sc.read_text())
+        sc["scenarios"][1].update(target="dev3", permissions={"PERM_X": True})
+        sc["scenarios"][0]["permissions"] = {"PERM_X": True}
+        self.sc.write_text(json.dumps(sc))
+        path, doc = result.init(self.sc, self.out)
+        self.assertEqual(doc["scenarios"][1]["target"], "dev3")           # copied by init
+        self.assertNotIn("target", doc["scenarios"][0])
+        self.assertEqual(result.actor_key(doc["scenarios"][1], "dev1"), "dev3.user")
+        self.assertEqual(result.actor_key({**doc["scenarios"][1], "target": "dev1"}, "dev1"), "user")
+        doc["environment"]["identity"] = {"admin": {"permissions": ["PERM_X"]}, "user": {"permissions": []},
+                                          "dev3.user": {"permissions": ["PERM_X"]}}
+        doc["environment"]["profiles"] = ["a", "b"]
+        doc["auth"] = {"admin": "LOGGED_IN", "dev3.user": "LOGGED_IN"}
+        for row, actual in ((doc["scenarios"][0], "The button is shown."), (doc["scenarios"][1], "A sign-in page.")):
+            row.update(status="pass", actual=actual)
+            del row["failure"], row["reason"]
+        doc["scenarios"][2].update(status="skipped", reason="read-only")
+        path.write_text(json.dumps(doc))
+        rc, out = quiet(result.finalize, path, True)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("differs live", out)  # dev3.user has PERM_X; dev1's user would not
+        rc, _ = quiet(render.main, [str(path), "--out", str(self.dir / "r.html")])
+        html = (self.dir / "r.html").read_text()
+        self.assertIn("on dev3</span>", html)
+        self.assertNotIn("<span class=\"perm-diff\">", html)
+
+    def test_render_into_another_dir_keeps_evidence_links(self):
+        # F26
+        path = self.filled(level="full")
+        quiet(result.finalize, path, True)
+        out = self.dir / "reports" / "x.html"
+        out.parent.mkdir()
+        rc, _ = quiet(render.main, [str(path), "--out", str(out)])
+        self.assertEqual(rc, 0)
+        html = out.read_text()
+        self.assertIn('src="../run/assets/smoke/S2-loop.png"', html)
+        self.assertIn('href="../run/assets/smoke/S2-console.log"', html)
+        self.assertTrue((out.parent / "../run/assets/smoke/S2-loop.png").resolve().is_file())
+        rc, _ = quiet(render.main, [str(path)])  # next to the result: plain relative paths
+        self.assertIn('src="assets/smoke/S2-loop.png"', (self.out / "FNA-1-x-smoke-report.html").read_text())
 
     def test_render_preflight_stop_and_missing_files(self):
         stop = {"status": "NO_CREDS", "message": "no [dev1.user]", "fix": "add [dev1.user]"}

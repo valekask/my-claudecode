@@ -111,6 +111,53 @@ class ContextTest(unittest.TestCase):
                     tbc.context(proj)
         self.assertEqual(e.exception.code, "BAD_CONFIG")
 
+    def test_writes_must_be_a_boolean(self):
+        # F5: writes = "false" was True through bool()
+        for val in ('"false"', '"true"', "1", "0"):
+            with tmpdir() as d:
+                proj, cfg = make_project(d, PROJECT, f'[dev1]\norigin = "https://d1.test"\nwrites = {val}\n')
+                with EnvPatch(TEST_BROWSER_CONFIG_HOME=cfg):
+                    with self.assertRaises(tbc.ContextError, msg=val) as e:
+                        tbc.context(proj, target="dev1")
+            self.assertEqual(e.exception.code, "BAD_CONFIG")
+            self.assertIn("writes", e.exception.message)
+            self.assertIn("[dev1] writes = true", e.exception.fix)
+        with tmpdir() as d:
+            proj, cfg = make_project(d, PROJECT, '[dev1]\norigin = "https://d1.test"\n')
+            with EnvPatch(TEST_BROWSER_CONFIG_HOME=cfg):
+                self.assertIs(tbc.context(proj, target="dev1")["target"]["writes"], False)
+
+    def test_malformed_tables_are_bad_config_not_a_traceback(self):
+        # F24
+        cases = {'login = "manual"\n': "[login]",
+                 'profiles = ["a"]\n': "[profiles]",
+                 'local = "npx serve"\n': "[local]",
+                 '[login]\nstart = 1\n': "`start`",
+                 '[profiles]\nsource = 5\n': "`source`",
+                 '[apps.x]\nmap = "app-map.md"\nmatch = 1\n': "`match`"}
+        for body, want in cases.items():
+            with tmpdir() as d:
+                proj, cfg = make_project(d, 'id = "demo"\n' + body, SERVERS)
+                with EnvPatch(TEST_BROWSER_CONFIG_HOME=cfg):
+                    with self.assertRaises(tbc.ContextError, msg=body) as e:
+                        tbc.context(proj)
+            self.assertEqual(e.exception.code, "BAD_CONFIG", body)
+            self.assertIn(want, e.exception.message, body)
+            self.assertTrue(e.exception.fix)
+        with tmpdir() as d:
+            proj, cfg = make_project(d, PROJECT, '[dev1]\norigin = "https://d1.test"\nactors = "admin"\n')
+            with EnvPatch(TEST_BROWSER_CONFIG_HOME=cfg):
+                with self.assertRaises(tbc.ContextError) as e:
+                    tbc.context(proj)
+        self.assertEqual(e.exception.code, "BAD_CONFIG")
+        self.assertIn("[dev1.actors]", e.exception.message)
+        with tmpdir() as d:  # the CLI prints the stop, no traceback
+            proj, cfg = make_project(d, 'id = "demo"\nlogin = "manual"\n', SERVERS)
+            buf = io.StringIO()
+            with EnvPatch(TEST_BROWSER_CONFIG_HOME=cfg), redirect_stdout(buf):
+                rc = tbc.main(["--dir", str(proj)])
+        self.assertEqual((rc, json.loads(buf.getvalue())["status"]), (2, "BAD_CONFIG"))
+
     def test_unknown_keys_are_warnings(self):
         with tmpdir() as d:
             proj, cfg = make_project(d, 'colour = "red"\n' + PROJECT,

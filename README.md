@@ -316,17 +316,17 @@ Turns acceptance criteria (a spec, a ticket, an AC list) - or, as a fallback, a 
 
 - **Every AC is accounted for** - covered by a scenario (`covers`) or declined with a reason; an observable AC with no UI yet still gets a scenario, so it fails
 - **Target and actor per scenario** - picks the actor from the server's actors and the app-map's roles; cross-app effects get a scenario under the same AC
-- **Safe operations by default** - no delete / disable / soft-delete steps (only "the control is visible and clickable"); writes only on a `writes = true` server
-- **Validated** - `validate-scenarios.py` (stdlib) rejects unknown keys and bad shapes; `--context` checks servers and actors
+- **Safe operations by default** - no delete / disable / soft-delete steps (only "the control is visible and clickable"); edits only on objects the scenario creates; writes only on a `writes = true` server; never creates, invites, edits or deletes users (an AC that needs it is declined)
+- **Validated** - `validate-scenarios.py` (stdlib) rejects unknown keys and bad shapes; `--context` checks servers and actors; an all-declined file (no scenarios) is valid but never run
 
 #### `smoke-test-runner`
 
 Runs a scenario file in a real browser and writes the **result file** (`<task>-<slug>-smoke-result.json`, format 1). **Drives the browser via `drive-browser`.** **Verify-and-report only** - never edits the scenario file, fixes code or ships.
 
-- **Safety rule on shared servers** - change only what this run created; ask before any delete or disable; log every created object in `created`
+- **Safety rule on shared servers** - change only what this run created; never create, invite, edit or delete users; ask before any delete or disable; log every created object in `created`
 - **Result for an agent first** - `verdict` / `summary`, and a `failure` object (step, selector, url, max 5 console errors, failed requests without queries or headers) on every failed or blocked scenario, at every evidence level
 - **Evidence levels** - `--evidence none|fail|full` (default `fail`): `fail` keeps one screenshot + console dump per failed / blocked scenario; `full` keeps one screenshot per scenario (region + caption, no annotation in the image) plus up to 5 **Also noticed** paper cuts
-- **Mechanical roll-up** - `result.py init / finalize / validate` derives counts, verdict and summary and checks the file against the scenario file
+- **Mechanical roll-up** - `result.py init / finalize / validate` derives counts, verdict and summary and checks the file against the scenario file (same scenarios, same fields, same file); `finalize` validates before it writes, so an invalid result lands as `blocked`, never as a stale `pass`
 - **HTML on demand** - `render-report.py` renders the report later, without a re-run
 - **Runs on `sonnet` at `high` effort** - browser driving is the token-heavy part; a false `pass` is the risk to watch, since the ship gate trusts the verdict
 
@@ -339,7 +339,7 @@ The **finalize phase**, run _after_ manual verification + smoke test pass. Docum
 - Invokes `writing-result-product` (user-facing changes at `Medium` / `Complex` tier - `Simple` skips it) and `writing-adr` (when warranted)
 - Shows `git status` / `git diff`, proposes a commit message in the repo's style, then commits on your go-ahead (with `--agentic`, the invocation is that go-ahead - the commit is local and revertible, which is what makes it the one git write a flag may authorize)
 - **Hands off to `open-pr`** - after committing it asks whether to open a PR for the branch (offered only on a non-default branch with an `origin` remote); declining leaves the branch local and unpushed. With `--agentic` it chains or stops instead of asking
-- **Verification is read, not assumed** - with `--agentic` it takes `smoke-test-runner`'s result file from the task dir and **stops** on non-`pass` or a missing verdict, rather than trusting an unattended pipeline
+- **Verification is read, not assumed** - with `--agentic` it takes `smoke-test-runner`'s result file from the task dir and **stops** on non-`pass`, a result that `result.py validate` rejects, or a missing verdict, rather than trusting an unattended pipeline
 - **Never** adds a `Co-Authored-By:` footer, amends, rebases, or pushes - pushing belongs to `open-pr`, behind its own approval
 
 #### `open-pr`

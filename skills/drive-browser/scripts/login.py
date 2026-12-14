@@ -6,7 +6,9 @@
   login.py <session> --url <url>                                       # legacy: one user per project
 
 `--url <deep link>` with --actor opens that page (a path, a query or a hash route such as
-`http://host/#/ws/x`) instead of the route, also after a login; `--route` wins over it.
+`http://host/#/ws/x`) instead of the route, also after a login; `--route` wins over it. The URL must be
+on the server's origin (else BAD_CONFIG, before any credential is read): one server's credentials never
+go to another origin.
 
 Project mode (`.test-browser/project.toml` found):
   origin + login mode from  ~/.config/test-browser/<id>/servers.toml   [<server>]
@@ -16,16 +18,23 @@ Legacy mode (no --actor): the user comes from TEST_BROWSER_USERNAME / _PASSWORD 
 the legacy `.env.local` chain; selector overrides from TEST_BROWSER_LOGIN_USER / _PASS / _SUBMIT.
 
 Logged in = on the app host AND no visible password field AND not on a …callback page AND the
-`ready` marker visible (when the project gives one). The URL must stop changing first (settle).
+`ready` marker visible (when the project gives one). The URL must stop changing first (settle); a page
+that does not settle, or that cannot be probed, is not logged in (a visible `ready` marker still counts).
+After a login the start URL (route or deep link) is opened again when the page is not on it, and that
+final page must pass the same test, else LOGIN_FAILED.
 Generic form fill: the visible password field + the visible text/email field of the same form,
 then Enter. Project selectors override it. The values go to the browser through a short-lived
 0600 file read by `playwright-cli run-code --filename` — never argv, env of the agent, or stdout,
 because `playwright-cli fill` echoes its value and writes it into `.playwright-cli/` snapshots.
+After a refusal or a fill/submit error the fields that hold a value are cleared; when that cannot be
+confirmed the session is closed. Browser-derived messages (the visible error) have both values replaced
+by ***.
 
 Max 2 form submits per account per run (`--run`, default: today) without a success in between: a
 LOGGED_IN resets the count, so the limit stops repeated wrong-password submits (account lockout) and
 never blocks routine logins. `--reset-attempts` clears the count — only after a person fixed the
-credentials.
+credentials. The check and the count are one locked step (parallel logins of one account cannot pass the
+limit together); an unreadable counter file is a stop, not a fresh count.
 
 Identity (D37): after REUSED / LOGGED_IN, when project.toml has [identity], the account's live
 permissions (and roles, when [identity] roles is set — from roles_source, which may hold {login}) are
@@ -33,7 +42,7 @@ read through the logged-in session: a fetch inside the page, with the page's bea
 ([identity] auth/token) when the API asks for it. No credential is used; the token and the login name
 stay in the page; only the two lists leave it. They are printed (`identity: …` line, or `identity` in
 --json) and cached in <.test-browser>/.temp/identity/<server>.<actor>.json for smoke-test-builder.
-An unreadable identity is a note (`identity.error`), never a stop.
+An unreadable identity (an error, a timeout) is a note (`identity.error`), never a stop.
 
 Prints one line `<STATUS>  session=… server=… actor=… host=… <detail>`, plus `fix: …` on a stop.
   REUSED | LOGGED_IN                            exit 0
@@ -45,6 +54,7 @@ Prints one line `<STATUS>  session=… server=… actor=… host=… <detail>`, 
 
 import argparse
 import datetime as dt
+import fcntl
 import json
 import os
 import re
@@ -54,6 +64,7 @@ import sys
 import tempfile
 import time
 import tomllib
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -144,11 +155,41 @@ def attempts_file(tb_dir):
     return Path(tempfile.gettempdir()) / "test-browser-login-attempts.json"
 
 
-def _load_attempts(path):
+@contextmanager
+def _locked(path):
+    """An exclusive lock on <path>.lock for one read-check-write of the counter (parallel logins)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(f"{path}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def _load_attempts(path, strict=True):
+    """{run: {account: n}}. A file that exists but cannot be read is a stop (fail closed: a lost count
+    could allow more wrong-password submits), unless `strict` is False (a reset starts over)."""
     try:
-        return json.loads(path.read_text())
-    except (OSError, ValueError):
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError):
+        data = None
+    ok = isinstance(data, dict) and all(
+        isinstance(r, dict) and all(isinstance(n, int) for n in r.values()) for r in data.values())
+    if ok:
+        return data
+    if not strict:
+        return {}
+    raise Stop("LOGIN_FAILED", f"the login attempt counter is unreadable: {path}",
+               f"remove {path} (it only counts login attempts), then run again")
+
+
+def _save_attempts(path, data):
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=1))
+    os.replace(tmp, path)
 
 
 def attempts_used(path, run, account):
@@ -156,12 +197,35 @@ def attempts_used(path, run, account):
 
 
 def count_attempt(path, run, account, reset=False):
-    data = _load_attempts(path)
-    runs = data.setdefault(run, {})
-    runs[account] = 0 if reset else int(runs.get(account, 0)) + 1
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=1))
-    return runs[account]
+    with _locked(path):
+        data = _load_attempts(path, strict=not reset)
+        runs = data.setdefault(run, {})
+        runs[account] = 0 if reset else int(runs.get(account, 0)) + 1
+        _save_attempts(path, data)
+        return runs[account]
+
+
+def claim_attempt(path, run, account):
+    """Check the limit and count one submit in one locked step. → (allowed, count)"""
+    with _locked(path):
+        data = _load_attempts(path)
+        runs = data.setdefault(run, {})
+        used = int(runs.get(account, 0))
+        if used >= MAX_ATTEMPTS:
+            return False, used
+        runs[account] = used + 1
+        _save_attempts(path, data)
+        return True, used + 1
+
+
+def redact(text, *values):
+    """`text` with every credential value replaced by *** (case-insensitive: a page may change the case)."""
+    if not isinstance(text, str):
+        return text
+    for v in values:
+        if isinstance(v, str) and v:
+            text = re.sub(re.escape(v), "***", text, flags=re.I)
+    return text
 
 
 # ---------------------------------------------------------------- browser
@@ -281,11 +345,30 @@ FILL_JS = r"""async page => {
     if (found) user = page.locator('[data-tb-login-user]').first();
   }
   if (!user || !(await vis(user))) return JSON.stringify({ ok: false, why: 'no-user-field' });
+  // Neither value may leave the page in a message, and neither may stay in a field for a later snapshot.
+  const hide = s => [C.pass, C.user].reduce((t, v) => v ? t.split(v).join('***') : t, String(s));
+  const clear = async () => {
+    let ok = true;
+    for (const l of await page.locator('input:visible').all()) {
+      try {
+        const v = await l.inputValue({ timeout: 2000 });
+        if (v && (v === C.pass || v === C.user || (await l.getAttribute('type')) === 'password'))
+          await l.fill('', { timeout: 2000 });
+      } catch (e) { ok = false; }
+    }
+    return ok;
+  };
   const before = page.url();
-  await user.fill(C.user);
-  await pw.fill(C.pass);
-  if (C.sel.submit) await page.locator(C.sel.submit).first().click();
-  else await pw.press('Enter');
+  try {
+    await user.fill(C.user, { timeout: C.wait });
+    await pw.fill(C.pass, { timeout: C.wait });
+    if (C.sel.submit) await page.locator(C.sel.submit).first().click({ timeout: C.wait });
+    else await pw.press('Enter', { timeout: C.wait });
+  } catch (e) {
+    let cleared = false;
+    try { cleared = await clear(); } catch (e2) {}
+    return JSON.stringify({ ok: false, why: 'submit-error', cleared, error: hide((e && e.message) || e).slice(0, 200) });
+  }
   const end = Date.now() + C.wait;
   let still = true;
   while (Date.now() < end) {
@@ -293,18 +376,17 @@ FILL_JS = r"""async page => {
     still = await vis(page.locator('input[type=password]:visible').first());
     if (!still || page.url() !== before) break;
   }
-  let error = '';
+  let error = '', cleared = true;
   if (still) {
-    // Clear the field: a later snapshot must never show the value.
-    try { for (const l of await page.locator('input[type=password]').all()) await l.fill(''); } catch (e) {}
+    try { cleared = await clear(); } catch (e) { cleared = false; }
     try {
       const sel = '[role=alert]:visible, .alert:visible, .error:visible, [class*="error" i]:visible, '
                 + '[id*="error" i]:visible, [class*="feedback" i]:visible';
       const t = (await page.locator(sel).allInnerTexts()).map(s => s.trim()).filter(Boolean);
-      error = Array.from(new Set(t)).join(' | ').split(C.pass).join('***').slice(0, 200);
+      error = hide(Array.from(new Set(t)).join(' | ')).slice(0, 200);
     } catch (e) {}
   }
-  return JSON.stringify({ ok: true, still, error });
+  return JSON.stringify({ ok: true, still, cleared, error });
 }"""
 
 
@@ -332,10 +414,16 @@ IDENTITY_JS = r"""async page => {
     const call = async (url, bearer) => {
       const h = { Accept: 'application/json' };
       if (bearer) h.Authorization = 'Bearer ' + bearer;
-      const res = await fetch(url, { credentials: 'include', headers: h });
-      let body = null;
-      try { body = await res.json(); } catch (e) {}
-      return { status: res.status, body };
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 10000);  // 4 calls at most stay under PC_TIMEOUT
+      try {
+        const res = await fetch(url, { credentials: 'include', headers: h, signal: ctl.signal });
+        let body = null;
+        try { body = await res.json(); } catch (e) {}
+        return { status: res.status, body };
+      } catch (e) {
+        return { status: ctl.signal.aborted ? 'no answer in 10 s' : String(e).slice(0, 120), body: null };
+      } finally { clearTimeout(timer); }
     };
     const fetchJson = async url => {
       if (C.auth !== 'bearer') {
@@ -379,7 +467,10 @@ def read_identity(browser, cfg):
     → {"permissions": [...], "roles"?: [...], "error"?: "roles not read: …"}
       or {"permissions": None, "error": "…"}"""
     keys = ("source", "permissions", "login", "roles_source", "roles", "auth", "token")
-    r = browser.run_code(IDENTITY_JS % {"cfg": json.dumps({k: cfg.get(k) for k in keys})})
+    try:
+        r = browser.run_code(IDENTITY_JS % {"cfg": json.dumps({k: cfg.get(k) for k in keys})})
+    except Stop as e:  # a browser timeout here must not turn a good login into a stop
+        return {"permissions": None, "error": f"live permissions not read: {e.message}"[:300]}
     if not r.get("ok"):
         why = r.get("why") or r.get("error") or "no answer"
         return {"permissions": None, "error": f"live permissions not read: {why}"[:300]}
@@ -425,25 +516,33 @@ class Login:
             st = self.probe()
             href = st.get("href")
             if href and href == prev and st.get("state") in ("complete", "interactive"):
-                return st
+                return {**st, "settled": True}
             prev = href
-        return st
+        return {**st, "settled": False}
 
     def classify(self, st):
-        """in | callback | form | unreachable | out"""
+        """in | callback | form | unreachable | unsettled | out
+
+        `in` needs a successful password-field probe (0 fields) and a page that settled — or, when the
+        project gives a `ready` marker, the marker visible (an app may keep changing its URL). A page that
+        did not settle, or whose probe failed, is `unsettled`, never `in`."""
         href = st.get("href") or ""
         p = urlsplit(href)
         if href.startswith("chrome-error:") or "error" in st and not href:
             return "unreachable"
-        if (st.get("pw") or 0) > 0:
+        pw = st.get("pw")
+        if isinstance(pw, int) and pw > 0:
             return "form"
+        unsettled = st.get("settled") is False or not (isinstance(pw, int) and pw == 0)
         if p.hostname == self.app_host and "callback" in (p.path or ""):
             return "callback"
-        if p.hostname == self.app_host:
+        if p.hostname == self.app_host and isinstance(pw, int) and pw == 0:
             if self.ready:
-                return "in" if self.probe(self.ready_s * 1000).get("ready") else "out"
-            return "in"
-        return "out"
+                if self.probe(self.ready_s * 1000).get("ready"):
+                    return "in"
+                return "unsettled" if unsettled else "out"
+            return "unsettled" if unsettled else "in"
+        return "unsettled" if unsettled else "out"
 
     def where(self, st):
         p = urlsplit(st.get("href") or "")
@@ -451,7 +550,7 @@ class Login:
 
     def check_session(self):
         """Open or reuse the session; recover a stranded callback once; wait out a silent refresh.
-        → ('in'|'form'|'out'|'unreachable', probe)"""
+        → ('in'|'form'|'out'|'unsettled'|'unreachable', probe)"""
         self.b.go(self.start)
         st = self.settle()
         kind = self.classify(st)
@@ -462,8 +561,8 @@ class Login:
             kind = self.classify(st)
             if kind == "callback":
                 kind = "out"
-        if kind == "out":
-            st = self.settle(self.settle_s)  # a silent refresh may still be in flight
+        if kind in ("out", "unsettled"):
+            st = self.settle(self.settle_s)  # a silent refresh or a slow redirect may still be in flight
             kind = self.classify(st)
             if kind == "callback":
                 kind = "out"
@@ -476,6 +575,14 @@ class Login:
             return st
         self.b.pc("goto", self.start)
         return self.settle()
+
+    def finish(self, st):
+        """After a login: open the start URL again when the page is not on it, then classify the page it
+        ends on — a deep link may still show a form or an error. → (kind, probe)"""
+        if (st or {}).get("href") == self.start:
+            return "in", st
+        st = self.open_start(st)
+        return self.classify(st), st
 
     def submit(self, user, password, wait_ms=8000):
         cfg = {"user": user, "pass": password, "wait": wait_ms,
@@ -493,6 +600,19 @@ def is_deep_link(url):
     return p.path not in ("", "/") or bool(p.query) or p.fragment not in ("", "/")
 
 
+def norm_origin(url):
+    """scheme://host[:port], lower case, default port dropped; '' when the URL has no scheme or host."""
+    p = urlsplit(url or "")
+    if not p.scheme or not p.hostname:
+        return ""
+    try:
+        port = p.port
+    except ValueError:
+        return ""
+    default = {"http": 80, "https": 443}.get(p.scheme.lower())
+    return f"{p.scheme.lower()}://{p.hostname.lower()}" + (f":{port}" if port and port != default else "")
+
+
 def plan(args):
     """Resolve everything that needs no browser. → dict; raises Stop / tbc.ContextError."""
     tb = tbc.find_tb_dir(args.dir)
@@ -502,6 +622,11 @@ def plan(args):
             raise Stop("NO_PROJECT", "--actor needs .test-browser/project.toml (this project is legacy)",
                        "add .test-browser/project.toml, or call without --actor (legacy) and pass --url")
         t = ctx["target"]
+        if args.url and norm_origin(args.url) != norm_origin(t["origin"]):
+            # Never send one server's credentials to another origin.
+            raise Stop("BAD_CONFIG", f"--url {tbc.origin_of(args.url) or args.url!r} is not on server "
+                                     f"{t['name']} ({t['origin']})",
+                       f"pass a full --url on {t['origin']}, or the --server whose origin the URL has")
         login_cfg = ctx["login"]
         route = args.route or login_cfg.get("start") or "/"
         start = args.url if (args.url and not args.route and is_deep_link(args.url)) \
@@ -551,7 +676,12 @@ def manual_login(p, browser, login, wait_s):
         time.sleep(3)
         st = login.probe()
         if login.classify(st) == "in":
-            return "LOGGED_IN", login.open_start(st), "(manual)"
+            kind, st = login.finish(st)
+            if kind != "in":
+                raise Stop("LOGIN_FAILED", f"logged in, but {p['start']} then showed {final_page(kind, login, st)}",
+                           "check that the route or deep link is a page this account may open, and "
+                           "project.toml [login] ready")
+            return "LOGGED_IN", st, "(manual)"
     raise Stop("MANUAL_NEEDED", f"nobody logged in within {wait_s} s",
                f"log in to {p['server']} in the open window, then run login.py again")
 
@@ -581,23 +711,34 @@ def run(args):
         raise Stop("UNREACHABLE", f"the browser could not open {p['start']}",
                    "check the server is up and reachable (VPN?), or start the local app")
     if kind != "form":
-        why = f"not logged in and no login form at {login.where(st)}"
+        if kind == "unsettled":
+            why = (f"the page did not settle at {login.where(st)} (the URL kept changing, or the page "
+                   "could not be probed)")
+        else:
+            why = f"not logged in and no login form at {login.where(st)}"
         if p["ready"]:
             why += f" (ready marker not visible: {p['ready']})"
         raise Stop("LOGIN_FAILED", why,
                    "set project.toml [login] start to a protected route (and `ready`); a two-step login "
                    "needs [login] user/pass/submit selectors or servers.toml login = \"manual\"")
 
-    used = attempts_used(state, run_id, p["account"])
-    if used >= MAX_ATTEMPTS:
-        raise Stop("LOGIN_FAILED", f"attempt limit reached ({used}/{MAX_ATTEMPTS} for {p['account']} in run {run_id})",
+    allowed, n = claim_attempt(state, run_id, p["account"])
+    if not allowed:
+        raise Stop("LOGIN_FAILED", f"attempt limit reached ({n}/{MAX_ATTEMPTS} for {p['account']} in run {run_id})",
                    f"check [{p['account']}] in credentials.toml, then run again with --reset-attempts")
-    n = count_attempt(state, run_id, p["account"])
-    r = login.submit(user, password)
+    try:
+        r = login.submit(user, password)
+    except Stop:
+        discard(browser)  # the browser did not answer: the fields may still hold the values
+        raise
+    r = {k: redact(v, user, password) for k, v in r.items()}
     del password
     if not r.get("ok"):
+        if r.get("why") not in ("no-password-field", "no-user-field") and not r.get("cleared"):
+            discard(browser)
         why = {"no-password-field": "the password field went away before the fill",
-               "no-user-field": "found a password field but no user field next to it (two-step login?)"}.get(
+               "no-user-field": "found a password field but no user field next to it (two-step login?)",
+               "submit-error": f"the form fill or submit failed: {r.get('error') or 'no detail'}"}.get(
             r.get("why"), r.get("error") or "the form fill failed")
         raise Stop("LOGIN_FAILED", why, "set project.toml [login] user / pass / submit selectors, "
                                         "or servers.toml login = \"manual\"")
@@ -609,17 +750,40 @@ def run(args):
         st = login.settle()
         kind = login.classify(st)
     if kind == "in":
+        kind, st = login.finish(st)
+        if kind != "in":
+            raise Stop("LOGIN_FAILED", f"logged in, but {p['start']} then showed {final_page(kind, login, st)} "
+                                       f"(attempt {n}/{MAX_ATTEMPTS})",
+                       "check that the route or deep link is a page this account may open, and "
+                       "project.toml [login] ready")
         count_attempt(state, run_id, p["account"], reset=True)
-        st = login.open_start(st)
         add_identity(p, browser)
         return "LOGGED_IN", p, st, f"(attempt {n}/{MAX_ATTEMPTS})"
     if kind == "form":
+        if not r.get("cleared", True):
+            discard(browser)  # a field may still hold a value
         err = r.get("error") or "the password field is still shown"
         raise Stop("REFUSED", f"login refused: {err} (attempt {n}/{MAX_ATTEMPTS})",
                    f"check [{p['account']}] login and password in credentials.toml"
                    if p["mode"] == "project" else "check TEST_BROWSER_USERNAME / _PASSWORD")
-    raise Stop("LOGIN_FAILED", f"after submit: not logged in at {login.where(st)} (attempt {n}/{MAX_ATTEMPTS})",
+    where = login.where(st) + (" (the page did not settle)" if kind == "unsettled" else "")
+    raise Stop("LOGIN_FAILED", f"after submit: not logged in at {where} (attempt {n}/{MAX_ATTEMPTS})",
                "check project.toml [login] start / ready; run with a headed browser to watch")
+
+
+def final_page(kind, login, st):
+    what = {"form": "a login form", "unsettled": "a page that did not settle",
+            "unreachable": "an error page"}.get(kind, "no logged-in page")
+    return f"{what} at {login.where(st)}"
+
+
+def discard(browser):
+    """Close the session after a browser error: a field may still hold a credential, and a later
+    snapshot of that page would show it."""
+    try:
+        browser.close()
+    except Stop:
+        pass
 
 
 def emit(status, p, st, note, fix, as_json, session):

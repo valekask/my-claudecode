@@ -84,8 +84,25 @@ class ValidateScenariosTest(unittest.TestCase):
         self.assertIn("$: AC-1 is both covered by a scenario and declined", warns)
 
     def test_empty_scenarios_and_not_an_object(self):
-        self.assertIn("$.scenarios: must be a non-empty list", errors({**GOOD, "scenarios": []}))
+        bare = {k: v for k, v in GOOD.items() if k != "declined_ac"}
+        self.assertTrue(any(e.startswith("$.scenarios: empty") for e in errors({**bare, "scenarios": []})))
+        self.assertTrue(any(e.startswith("$.scenarios: empty")
+                            for e in errors({**GOOD, "scenarios": [], "declined_ac": []})))
+        self.assertIn("$.scenarios: must be a list", errors({**GOOD, "scenarios": {}}))
         self.assertEqual(errors([]), ["$: the file must hold one JSON object"])
+
+    def test_all_declined_record_is_valid(self):
+        # F23: a spec whose only AC needs email → no scenario, every AC declined
+        doc = {"format": 1, "id": "x", "target": "dev1", "scenarios": [],
+               "declined_ac": [{"id": "AC-1", "reason": "needs email"}]}
+        self.assertEqual(vs.validate(doc), ([], []))
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "x-smoke-scenarios.json"
+            f.write_text(json.dumps(doc))
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(vs.main([str(f)]), 0)
+        self.assertIn("0 scenarios, 1 declined — all AC declined, nothing to run", buf.getvalue())
 
     def test_cli_exit_codes(self):
         with tempfile.TemporaryDirectory() as d:

@@ -41,8 +41,13 @@ file before the run (D5): scenarios are cheap to fix on paper and expensive in a
 2. **Live permissions** (when `identity` is not null): for each actor you may pick that has no
    entry in `target.identity`, read it once:
    `drive-browser/scripts/login.py <id>-<server>-<actor> --server <t> --actor <actor> --json`
-   → its `identity` (also cached). A login stop or `permissions: null` → name it in your
-   summary ("live permissions of <actor> unknown") and pick by the Roles table only.
+   → its `identity` (also cached). Two outcomes, two rules:
+   - **A login stop** (any status but `REUSED` / `LOGGED_IN`: `NO_CREDS`, `REFUSED`,
+     `LOGIN_FAILED`, `MANUAL_NEEDED`, `UNREACHABLE`, `BAD_CONFIG`, …) → do **not** pick that
+     actor: the runner cannot use it either (D9). Pick another actor that covers the scenario;
+     none → stop and report the code and its fix line to the person. Do not retry the login.
+   - **Logged in, but `permissions: null`** → the actor is usable; name it in your summary ("live
+     permissions of <actor> unknown") and pick by the Roles table only.
 3. The **app-map** of each app the AC touch: routes, load landmarks, the Profiles table, the
    **Roles** table (role → usual permissions → what the user sees), the **Permissions** table
    (`PERM_*` → pages and actions it unlocks), sandbox and write rules, cross-app lines, the
@@ -75,19 +80,30 @@ file before the run (D5): scenarios are cheap to fix on paper and expensive in a
    `profiles` to only the profiles the AC depend on; the runner stops when one of them is not
    live (extra live profiles are fine). A scenario that needs another server holds its own
    `target` (+ `profiles`).
-6. **Test data.** Reference a `test-data.md` recipe or catalog item in the steps ("Use a user
-   from *Find → agent users*"). Created objects carry the run id and the project's prefix
-   (for example `agent-`), as `test-data.md` says.
-7. **Safe operations only** (D8, D14). Editing data the run created, or the project's
-   sandbox data, is fine. **Soft delete, disable and delete are not**: by default the
-   scenario only checks that the control is visible and clickable — do not press it. A
-   step that needs an email, an SMS or another out-of-band system → decline the AC.
-   A scenario that must write runs on a server with `writes = true`; none → decline
-   "needs a write; no server with writes = true".
-8. **Account for every AC.** An AC you do not turn into a scenario goes to `declined_ac` with
+6. **Test data.** Reference a `test-data.md` recipe or catalog item in the steps ("Open the
+   workspace from *Find → agent workspaces*"). Created objects carry the run id and the
+   project's prefix (for example `agent-`), as `test-data.md` says.
+7. **Safe operations only** (D8, D14, D18). The runner changes only what the run created, so a
+   scenario edits only an object it creates first (a copy from a `test-data.md` *Create*
+   recipe, named with the run id). Existing data — the sandbox and `agent-` objects included —
+   is read-only: open it, look at it, never save a change to it. An edit with no *Create* recipe
+   → decline "needs an edit; no recipe to create a copy to edit". **Soft delete, disable and
+   delete are not safe**: by default the scenario only checks that the control is visible and
+   clickable — do not press it. A step that needs an email, an SMS or another out-of-band system
+   → decline the AC. A scenario that must write runs on a server with `writes = true`; none →
+   decline "needs a write; no server with writes = true".
+8. **Never create, invite, edit or delete users (accounts)** — on any server, and never change an
+   account's roles or permissions. Scenarios use the existing test accounts (`servers.toml`
+   actors) only. An AC that needs a new, invited, changed or removed account → decline it
+   "needs a user account change — agents never create, invite, edit or delete users".
+9. **Account for every AC.** An AC you do not turn into a scenario goes to `declined_ac` with
    a one-line reason ("store-level logic, no UI surface — expect unit coverage", "needs
    email"). An AC that is observable but whose UI seems missing is **not** declined: write
    the scenario — it will fail, which is the point.
+10. **Every AC declined** → write the file with `"scenarios": []` and every AC in
+   `declined_ac` (an all-declined record). The validator accepts it ("all AC declined, nothing
+   to run"); the runner does not run it and writes no result, so it never yields a browser
+   verdict. Say so in your report.
 
 ### From a diff (fallback, no AC)
 
@@ -124,7 +140,7 @@ page) → scenarios for the changed routes' success criteria and the obvious reg
   the permissions the expected result depends on. The runner compares them with the actor's live
   permissions and judges by the live ones (D37).
 - `covers`, `profiles`, `source`, `declined_ac`, `role`, `permissions`, per-scenario `target` /
-  `profiles`: optional.
+  `profiles`: optional. `scenarios` may be empty only when `declined_ac` holds every AC.
 - Ids `S1`, `S2`, … in order. Unknown keys are invalid.
 
 Then validate — fix every `ERROR` and re-run until `OK`:
@@ -150,5 +166,7 @@ builder rewrites the file; the runner never edits it.
 
 - Never open a browser or read `credentials.toml`.
 - Account for every AC — covered or declined with a reason.
-- Safe operations by default; no delete, disable or soft delete steps (D14).
+- Safe operations by default; no delete, disable or soft delete steps (D14); edits only on
+  objects the scenario creates (D18).
+- Never create, invite, edit or delete users (accounts); decline an AC that needs it.
 - The file must pass `validate-scenarios.py` before you report it.

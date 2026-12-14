@@ -10,12 +10,14 @@ and writes <base>-smoke-report.html next to the result (or --out). A dir argumen
 *-smoke-result.json in it. Screenshots stay untouched: each region is a CSS box over the image,
 with the caption on top; click a screenshot for full size. Only evidence files that exist are shown
 (the evidence level decides what a run kept). --link adds a link to the header (a ticket, a PR);
-without it, `source` of the scenario file is linked when it is a URL.
+without it, `source` of the scenario file is linked when it is a URL. With --out in another dir, the
+evidence links point back to the files next to the result.
 """
 
 import argparse
 import html
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -84,9 +86,22 @@ def badge(status):
     return f'<span class="badge b-{cls}">{esc(label)}</span>'
 
 
+def href_for(prefix, rel):
+    """The link to an evidence file (relative to the result) from the report's dir."""
+    return rel if prefix in ("", ".") else f"{prefix}/{rel}"
+
+
+def actor_key(s, main_target):
+    """`<server>.<actor>` for a scenario with its own target, else `<actor>` (result.py's rule)."""
+    actor, t = s.get("actor"), s.get("target")
+    if not isinstance(actor, str):
+        return None
+    return f"{t}.{actor}" if isinstance(t, str) and t and t != main_target else actor
+
+
 class Figures:
-    def __init__(self, base):
-        self.base, self.count, self.boxes = base, 0, 0
+    def __init__(self, base, prefix=""):
+        self.base, self.prefix, self.count, self.boxes = base, prefix, 0, 0
 
     def evidence(self, ev, fallback_caption=""):
         """One evidence entry (object or bare path) → HTML; a missing file renders nothing."""
@@ -98,13 +113,14 @@ class Figures:
             return ""
         ext = Path(rel).suffix.lower()
         if ext in VIDEO_EXT:
-            return video({"file": rel, "caption": ev.get("caption", "")})
+            return video({"file": rel, "caption": ev.get("caption", "")}, self.prefix)
         if ext not in IMAGE_EXT:
-            return f'<p class="filelink">File: <a href="{esc(rel)}">{esc(rel)}</a></p>'
+            return f'<p class="filelink">File: <a href="{esc(href_for(self.prefix, rel))}">{esc(rel)}</a></p>'
         return self.figure(rel, ev.get("region") or {}, ev.get("caption") or fallback_caption)
 
     def figure(self, rel, region, cap):
         self.count += 1
+        url = href_for(self.prefix, rel)
         size = img_size(self.base / rel)
         box = region.get("box")
         sel = region.get("selector", "")
@@ -133,23 +149,24 @@ class Figures:
 <figure class="shot">
   <button class="zoom" type="button" aria-label="View full size: {esc(cap or rel)}">
     <span class="frame" data-w="{size[0] if size else 0}">
-      <img src="{esc(rel)}"{dims} loading="lazy" alt="{esc(cap or rel)}">
+      <img src="{esc(url)}"{dims} loading="lazy" alt="{esc(cap or rel)}">
       {overlay}{cap_on}
     </span>
   </button>
-  <figcaption>{under}{sel_note}<a class="file" href="{esc(rel)}">{esc(rel.split('/')[-1])}</a></figcaption>
+  <figcaption>{under}{sel_note}<a class="file" href="{esc(url)}">{esc(rel.split('/')[-1])}</a></figcaption>
 </figure>"""
 
 
-def video(v):
+def video(v, prefix=""):
     if isinstance(v, str):
         v = {"file": v}
     rel = v.get("file", "")
+    url = href_for(prefix, rel)
     cap = v.get("caption", "")
     sid = v.get("scenario", "")
     label = " · ".join(x for x in (f'<a href="#{esc(sid)}">{esc(sid)}</a>' if sid else "", esc(cap)) if x)
-    return (f'<figure class="vid"><video controls preload="metadata" src="{esc(rel)}"></video>'
-            f'<figcaption>{label}<a class="file" href="{esc(rel)}">{esc(rel.split("/")[-1])}</a></figcaption></figure>')
+    return (f'<figure class="vid"><video controls preload="metadata" src="{esc(url)}"></video>'
+            f'<figcaption>{label}<a class="file" href="{esc(url)}">{esc(rel.split("/")[-1])}</a></figcaption></figure>')
 
 
 def url_links(urls, top):
@@ -237,7 +254,10 @@ def render(result_path, out=None, link=None):
     elif J.get("scenarios_file"):
         warnings.append("scenario file not found (steps not shown): %s" % J["scenarios_file"])
     steps = {s.get("id"): s.get("steps") or [] for s in sc_doc.get("scenarios") or [] if isinstance(s, dict)}
-    figs = Figures(base)
+    if out is None:
+        out = base / (re.sub(r"-smoke-result$|-result$", "", result_path.stem) + "-smoke-report.html")
+    prefix = Path(os.path.relpath(base.resolve(), Path(out).resolve().parent)).as_posix()
+    figs = Figures(base, prefix)
     rid = J.get("id") or result_path.stem
 
     scenarios = []
@@ -328,7 +348,7 @@ def render(result_path, out=None, link=None):
         st_html = "<ol>" + "".join(f"<li>{md_inline(x)}</li>" for x in st) + "</ol>" if st else "<p>—</p>"
         ev = s.get("evidence") or []
         shots = "".join(figs.evidence(e) for e in ev)
-        vids = "".join(video(v) for v in vid_by_sc.get(s["id"], []))
+        vids = "".join(video(v, prefix) for v in vid_by_sc.get(s["id"], []))
         cls = STATUS.get(s["status"], ("skip",))[0]
         top = s["status"] in LINK_ON_TOP
         links = url_links(s["_urls"], top)
@@ -336,7 +356,9 @@ def render(result_path, out=None, link=None):
         actor = f'<span class="covers">as {esc(s["actor"])}</span>' if s.get("actor") else ""
         reason = f'<p class="reason"><strong>Reason:</strong> {md_inline(s["reason"])}</p>' if s.get("reason") else ""
         role = f'<span class="covers">role {esc(s["role"])}</span>' if s.get("role") else ""
-        live = (ident.get(s.get("actor")) or {}).get("permissions")
+        if s.get("target"):
+            role += f'<span class="covers">on {esc(s["target"])}</span>'
+        live = (ident.get(actor_key(s, t.get("name"))) or {}).get("permissions")
         reason += permissions_html(s.get("permissions"), live)
         if s.get("role_note"):
             reason += f'<p class="reason"><strong>Role note:</strong> {md_inline(s["role_note"])}</p>'
@@ -376,7 +398,7 @@ def render(result_path, out=None, link=None):
         sections.append('<h2 id="fallbacks">Live fallbacks (not in the app-map)</h2>'
                         + simple_list(J["live_fallbacks"], md_inline))
     if videos:
-        sections.append('<h2 id="videos">Videos</h2>' + "".join(video(v) for v in videos))
+        sections.append('<h2 id="videos">Videos</h2>' + "".join(video(v, prefix) for v in videos))
 
     page = f"""<!doctype html>
 <html lang="en">
@@ -412,8 +434,6 @@ Pink boxes are the json regions, drawn as an overlay; the screenshots are unchan
 </body>
 </html>
 """
-    if out is None:
-        out = base / (re.sub(r"-smoke-result$|-result$", "", result_path.stem) + "-smoke-report.html")
     Path(out).write_text(page)
     return Path(out), "scenarios: %d, figures: %d, boxes: %d" % (len(scenarios), figs.count, figs.boxes)
 

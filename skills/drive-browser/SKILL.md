@@ -102,6 +102,7 @@ User level (templates for the person; never write `credentials.toml` yourself):
 
 ```toml
 # ~/.config/test-browser/<id>/servers.toml — no secrets; read-only unless writes = true
+# (writes is a TOML boolean: true / false without quotes; anything else is BAD_CONFIG)
 [dev1]
 origin = "https://dev1.example.com"
 writes = true
@@ -150,7 +151,7 @@ Only these stops (D15); the first failure stops the run with one fix line (D9):
 
 | Code | Means |
 |---|---|
-| `NO_PROJECT` / `BAD_CONFIG` | no or invalid `.test-browser/project.toml` / TOML file |
+| `NO_PROJECT` / `BAD_CONFIG` | no or invalid `.test-browser/project.toml` / TOML file (a wrong type — `login = "manual"` at the top level, `writes = "false"` — is `BAD_CONFIG` too); or profiles are expected but `project.toml` has no `[profiles]` source to verify them |
 | `NO_SERVER` | the target is not in `servers.toml` (or the file is missing) |
 | `NO_CREDS` | an actor has no `[<server>.<actor>]` login + password (placeholder `CHANGE_ME` counts as missing) |
 | `UNREACHABLE` | the origin gives no HTTP answer; for a local server (`local`, `local-*`, or a `localhost` origin), the fix line is the `[local] serve` command with `{port}` = the origin's port |
@@ -174,15 +175,22 @@ scripts/login.py <session> --server <server|url> --actor <actor> [--route /path 
 - **Session name** = `<id>-<server>-<actor>` (for example `fna-ui-dev1-admin`), so each
   account keeps its own session and reuses it.
 - `--url <deep link>` (a path, a query or a hash route such as `http://localhost:4201/#/ws/x`)
-  opens that page instead of the route, also after a fresh login; `--route` wins over it.
+  opens that page instead of the route, also after a fresh login; `--route` wins over it. The
+  URL must be on the `--server`'s origin — else `BAD_CONFIG` before any credential is read, so
+  one server's credentials never reach another origin.
 - It opens or reuses the session on `--route` (default `[login] start`), waits until the
   **full URL** stops changing, and decides: **logged in** = on the app host **and** no
   visible password field **and** not on a `…callback` page **and** the `ready` marker
-  visible (when given). A stranded callback is recovered once (clear this origin's storage,
-  one clean navigation); a silent token refresh is waited out once.
+  visible (when given). A page whose URL does not stop changing, or that cannot be probed, is
+  **not** logged in (unless the `ready` marker is visible). After a login the start URL (route
+  or deep link) is opened again when the page is not on it, and that final page must pass the
+  same test, else `LOGIN_FAILED`. A stranded callback is recovered once (clear this origin's
+  storage, one clean navigation); a silent token refresh is waited out once.
 - Not logged in and a password field is visible → **generic form fill**: the visible
   password field + the visible text/email field of the same form, then Enter.
-  `project.toml [login] user / pass / submit` override it.
+  `project.toml [login] user / pass / submit` override it. After a refusal or a fill / submit
+  error the filled fields are cleared (the session is closed when that cannot be confirmed),
+  and the login and the password are replaced by `***` in every message.
 - Outcomes:
 
 | Output | Exit | Then |
@@ -197,7 +205,9 @@ scripts/login.py <session> --server <server|url> --actor <actor> [--route /path 
 - **Max 2 form submits per account per run** (`--run`; default: today) without a success in
   between — a `LOGGED_IN` resets the count. The third call stops with `LOGIN_FAILED` (attempt
   limit). Do not retry in a loop. Use
-  `--reset-attempts` **only** after the person says they fixed the credentials.
+  `--reset-attempts` **only** after the person says they fixed the credentials. The count is
+  locked, so parallel logins of one account cannot pass the limit together; an unreadable
+  counter file is a `LOGIN_FAILED` stop whose fix line names the file.
 - **`login = "manual"`** (for example Game Warden): `login.py` opens a **headed** window and
   waits (default 300 s, `--manual-wait`) for the person to log in; later calls reuse the
   session. Call it with a Bash timeout above the wait. Never ask for a password in the chat.
@@ -223,7 +233,8 @@ not with credentials:
 - Output: `identity: permissions=A,B roles=R` (text) or `"identity": {"permissions": [...],
   "roles": [...]}` (`--json`; `roles` only when configured). Not readable →
   `{"permissions": null, "error": "…"}`; roles not readable → the permissions plus
-  `"error": "roles not read: …"`. **Never a stop** — the caller notes it and goes on.
+  `"error": "roles not read: …"`. **Never a stop** — a failed or hanging read (each fetch gives up
+  after 10 s) is a note; the caller notes it and goes on.
 - Cached per server + actor in `.test-browser/.temp/identity/<server>.<actor>.json`;
   `tbcontext.py --target <server>` shows the cached ones under `target.identity` (no browser).
 - **Judge by permissions, not by the actor name or the role.** The role → permission mapping is

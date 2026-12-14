@@ -24,12 +24,19 @@ Script paths below are relative to `~/.claude/skills/`.
 > users or their data. Change only what you created in this run. If a step needs a delete or
 > a disable, stop and ask first.
 
+- **Never create, invite, edit or delete users (accounts)** — on any server, `writes = true` or
+  not, with or without the run prefix, and never change an account's roles or permissions. Use
+  the existing test accounts (`servers.toml` actors). A scenario that needs it is `skipped`,
+  reason "needs a user account change — agents never create, invite, edit or delete users". This
+  rule has no "yes" that unlocks it.
 - Soft delete, disable and delete: by default only check that the control is **visible and
   clickable** — do not press it (D14). Pressing it needs the person's "yes" in this session,
   and only on an object this run created. No "yes" → the scenario is `skipped`, reason
   "needs a delete — asked, not confirmed (D18)".
 - Write only on a server with `writes = true` in `servers.toml`. On any other server, stay
   read-only; a scenario that must write is `skipped`, reason "server is read-only".
+- Change only objects this run created. Existing data — the project's sandbox and `agent-`
+  objects included — is read-only; a scenario that edits data works on a copy it creates first.
 - Name what you create with the project's prefix and the run id (`.test-browser/test-data.md`
   says how) and log every created object in `created` (what, name, URL) — this is the list a
   person uses to clean up.
@@ -66,34 +73,61 @@ smoke-test-builder/scripts/validate-scenarios.py <scenarios.json>
 Not `OK` → stop and report the `ERROR` lines to the caller. Do not run and do not fix the
 file — that is the builder's job.
 
+`OK … 0 scenarios … all AC declined, nothing to run` → do not run and write no result file:
+report "nothing to run — every AC declined" with each declined AC and its reason, and stop. No
+result means no browser verdict, so nothing downstream can read it as a pass.
+
 ### 2 — Result skeleton
 
 ```sh
 smoke-test-runner/scripts/result.py init <scenarios.json> --out <dir> --target <t> --evidence <level>
 ```
 
-Every scenario starts as `blocked` / "not run". You fill in each one you run.
+Every scenario starts as `blocked` / "not run". You fill in each one you run. `init` copies a
+scenario's own `target` into its row and records the scenario file's fingerprint
+(`scenarios_sha256`); do not edit `title`, `actor`, `expected`, `covers`, `role`, `permissions`
+or `target` in a row — `finalize` rejects a result that differs from the reviewed scenarios.
 
 ### 3 — Preflight (D15)
 
+Group the scenarios by **effective target** (a scenario's own `target`, else `<t>`) and run one
+preflight per group, with only that group's actors and profiles:
+
 ```sh
-drive-browser/scripts/preflight.py --target <t> --actors <actors of the file> [--profiles <file profiles>] --json
+drive-browser/scripts/preflight.py --target <group target> --actors <actors of that group> [--profiles <its profiles>] --json
 ```
 
-A scenario with its own `target` gets its own preflight. On a stop (`status` ≠ `OK`):
-`result.py init … --preflight <the json>` (every scenario `blocked`, reason "preflight"),
-then step 7. Never work around a stop.
+The run's own target uses the file's `profiles`; a scenario with its own `target` uses its own
+`profiles`. On a stop (`status` ≠ `OK`) in any group: `result.py init … --preflight <the json>`
+(every scenario `blocked`, reason "preflight"), then step 7. Never work around a stop.
+Expected profiles with no `[profiles]` source in `project.toml` are a `BAD_CONFIG` stop.
 
 ### 4 — Log in, one session per actor
 
 ```sh
-drive-browser/scripts/login.py <id>-<server>-<actor> --server <t> --actor <actor> --run <run-id> --json
+drive-browser/scripts/login.py <id>-<server>-<actor> --server <server> --actor <actor> --run <run-id> --json
 ```
 
-Record each outcome in `auth` (`{"admin": "LOGGED_IN"}`). Anything but `REUSED` /
-`LOGGED_IN` is a stop: re-init with `--preflight <login json>` (`REFUSED` → `LOGIN_REFUSED`,
-others → `LOGIN_FAILED`) and go to step 7. Do not call `login.py` again for that account
-in this run (the script allows 2 submits anyway).
+`<server>` is the scenario's effective target. **Actor key** in `auth` and
+`environment.identity`: `<actor>` on the run's target, `<server>.<actor>` for a scenario with its
+own target (`"dev3.admin"`) — the same actor name on two servers is two accounts.
+
+Record each outcome in `auth` (`{"admin": "LOGGED_IN", "dev3.admin": "REUSED"}`). Anything but
+`REUSED` / `LOGGED_IN` is a stop: re-init with `--preflight <login json>` (`REFUSED` →
+`LOGIN_REFUSED`, others → `LOGIN_FAILED`) and go to step 7. Do not call `login.py` again for
+that account in this run (the script allows 2 submits anyway). `finalize` rejects a result whose
+`auth` holds a failure while preflight is `OK`.
+
+**Legacy project** (preflight `OK` with the note "legacy .env.local in use (one user)"; no
+`project.toml`): one account, no actors, no identity. The target must be a URL. Log in once, without
+`--actor`:
+
+```sh
+drive-browser/scripts/login.py legacy-<host> --url <target origin + first route> --run <run-id> --json
+```
+
+Record that one outcome under every actor of the file in `auth`, and run every scenario in that
+one session. The stop rules above apply.
 
 **Identity (D37):** when the project has `[identity]` (`tbcontext.py` → `identity` not null),
 each login record carries `identity`. Record it per actor in `environment.identity.<actor>`
@@ -104,7 +138,9 @@ each login record carries `identity`. Record it per actor in `environment.identi
 (`profiles_live` null), read them in the session (`drive-browser` → Preflight). Record
 `environment.profiles` and `environment.profiles_expected`. An expected profile that is not
 live is a stop with `PROFILE_MISMATCH` (live vs expected in the message). Extra live profiles
-are fine: the check is expected ⊆ live.
+are fine: the check is expected ⊆ live. They cannot be read in the session either → also a
+`PROFILE_MISMATCH` stop, message "expected profiles could not be verified: <why>" — never run on
+unverified profiles.
 
 ### 5 — Run each scenario
 
@@ -140,7 +176,8 @@ In the actor's session, through `drive-browser`:
   `console` (max 5 error lines, each max 300 chars — `playwright-cli -s=<s> console error`),
   `requests` (only failed ones — status ≥ 400 or a network error — max 10, grouped as
   `{method, path, status, count}`). **Never** headers, bodies, cookies, query strings or
-  tokens.
+  tokens: `failure.url` has no query string, and cut a code, token, state or bearer out of a
+  console line before you save it. No other keys in `failure`.
 
 ### 6 — Evidence (D31)
 
@@ -176,11 +213,14 @@ status, the counts or the verdict. If a scenario covers it, it is a `fail`, not 
 smoke-test-runner/scripts/result.py finalize <result.json>
 ```
 
-It sets `counts`, `verdict`, `summary` and `finished`, then validates the file against the
-scenario file. Fix every `ERROR` and run it again until `OK`. Do not set the verdict by hand.
+It sets `counts`, `verdict`, `summary` and `finished`, validates the result against the
+scenario file (which must exist next to it, as `scenarios_file` names it), and only then writes
+it. An invalid result is written with verdict `blocked` ("blocked — invalid result …"), so a stale
+or wrong `pass` never stays on disk. Fix every `ERROR` and run it again until `OK`. Do not set the
+verdict by hand.
 
-Verdict: `blocked` when preflight stopped; else `fail` when any scenario fails; else
-`blocked` when any is blocked; else `pass` (`skipped` and `known` allowed).
+Verdict: `blocked` when preflight stopped or there are no scenarios; else `fail` when any
+scenario fails; else `blocked` when any is blocked; else `pass` (`skipped` and `known` allowed).
 
 ### 8 — Report and clean up
 
@@ -202,6 +242,7 @@ Verdict: `blocked` when preflight stopped; else `fail` when any scenario fails; 
   "format": 1,
   "id": "FNA-15986-smoke",
   "scenarios_file": "FNA-15986-platform-profiles-testing-smoke-scenarios.json",
+  "scenarios_sha256": "3f1c…",
   "verdict": "pass|fail|blocked",
   "summary": "fail — 14 pass, 2 fail, 1 blocked, 3 skipped",
   "preflight": { "status": "OK", "message": null, "fix": null },
@@ -227,7 +268,7 @@ Verdict: `blocked` when preflight stopped; else `fail` when any scenario fails; 
       "role_note": "role admin usually has PERM_USER_INVITE; admin on dev1 lacks it live — judged by the permissions (button hidden); AC-1 not proven with this actor" }
   ],
   "declined_ac": [ { "id": "AC-4", "reason": "needs email" } ],
-  "created": [ { "what": "user", "name": "agent-u-20261210a", "url": "https://dev1.example.com/users" } ],
+  "created": [ { "what": "workspace", "name": "agent-ws-20261210a", "url": "https://dev1.example.com/workspaces" } ],
   "also_noticed": [],
   "live_fallbacks": ["S1: \"Invite users\" resolved live (not in the app-map)"],
   "videos": [],
@@ -240,6 +281,9 @@ Verdict: `blocked` when preflight stopped; else `fail` when any scenario fails; 
   `UNREACHABLE`, `PROFILE_MISMATCH`, `LOGIN_REFUSED`, `LOGIN_FAILED`, with `message` and one
   `fix` line.
 - `declined_ac` is the scenario file's list, copied unchanged.
+- `scenarios_sha256`: written by `init`; `validate` stops when the scenario file changed after the
+  run started (a regenerated file may reuse the ids with another meaning).
+- A scenario with its own `target` keeps it in its row; its actor key is `<server>.<actor>`.
 - `environment.build`: only when the project says how to read it.
 - `environment.identity`, scenario `role` / `permissions` (copied by `init`) and `role_note`:
   optional (D37); the format stays 1. `finalize` warns when a scenario's `permissions` differ
@@ -251,6 +295,7 @@ Verdict: `blocked` when preflight stopped; else `fail` when any scenario fails; 
 - Never edit the scenario file; never fix code, ship, push or edit trackers.
 - Follow the D18 safety rule; log everything you create.
 - Never type, print or read a password; only `login.py` logs in.
+- Never create, invite, edit or delete users (accounts); change only objects this run created.
 - Every `fail` / `blocked` has a `failure` object; every `blocked` / `skipped` has a `reason`.
 - Judge by the live permissions, not by the actor name or the role (D37); note every difference.
 - `result.py finalize` must print `OK` before you report.

@@ -144,20 +144,43 @@ def load_project(tb_dir):
         if not isinstance(app, dict) or not isinstance(app.get("map"), str):
             raise ContextError("BAD_CONFIG", f"project.toml [apps.{name}] needs `map = \"<app-map file>\"`",
                                f"fix [apps.{name}] in {path}")
+        if not isinstance(app.get("match", "/"), str):
+            raise ContextError("BAD_CONFIG", f"project.toml [apps.{name}] `match` must be a string (\"/ca2/\")",
+                               f"fix [apps.{name}] match in {path}")
         if not (tb_dir / app["map"]).is_file():
             warnings.append(f"[apps.{name}] map file not found: {app['map']}")
-    login = data.get("login") or {}
+    login = table(data, "login", path, str)
     warnings += [f"project.toml [login]: unknown key '{k}'" for k in login if k not in LOGIN_KEYS]
+    profiles = table(data, "profiles", path, str)
+    local = table(data, "local", path, str)
     identity = load_identity_config(data.get("identity"), path, warnings)
     return {
         "id": pid,
         "apps": {n: {"map": a["map"], "match": a.get("match", "/")} for n, a in apps.items()},
-        "profiles": data.get("profiles") or None,
+        "profiles": profiles or None,
         "login": {k: login.get(k) for k in LOGIN_KEYS},
-        "local": data.get("local") or None,
+        "local": local or None,
         "identity": identity,
         "_warnings": warnings,
     }
+
+
+def table(data, key, path, value_type=None, label=None):
+    """data[key] as a table ({} when absent); every value a `value_type` when given. Else BAD_CONFIG.
+    `label` is the table name in messages (default: key)."""
+    label = label or key
+    sec = data.get(key)
+    if sec is None:
+        return {}
+    if not isinstance(sec, dict):
+        raise ContextError("BAD_CONFIG", f"{path.name} [{label}] must be a table, not a {type(sec).__name__}",
+                           f"make [{label}] a table in {path}")
+    if value_type:
+        for k, v in sec.items():
+            if not isinstance(v, value_type):
+                raise ContextError("BAD_CONFIG", f"{path.name} [{label}] `{k}` must be a string",
+                                   f'set [{label}] {k} = "…" in {path}')
+    return sec
 
 
 def load_identity_config(sec, path, warnings):
@@ -265,11 +288,17 @@ def load_servers(project_id):
         if login not in ("form", "manual"):
             raise ContextError("BAD_CONFIG", f"servers.toml [{name}] login must be \"form\" or \"manual\"",
                                f"fix [{name}] login in {path}")
+        writes = s.get("writes", False)
+        if not isinstance(writes, bool):
+            raise ContextError("BAD_CONFIG", f"servers.toml [{name}] writes must be true or false (a TOML boolean, "
+                                             f"no quotes), got {writes!r}",
+                               f"set [{name}] writes = true or writes = false in {path}")
+        actors = table(s, "actors", path, str, label=f"{name}.actors")
         servers[name] = {
             "origin": origin.rstrip("/"),
-            "writes": bool(s.get("writes", False)),
+            "writes": writes,
             "login": login,
-            "actors": dict(s.get("actors") or {}),
+            "actors": dict(actors),
             "_unknown": sorted(k for k in s if k not in SERVER_KEYS),
         }
     return servers

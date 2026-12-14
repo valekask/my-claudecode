@@ -71,6 +71,20 @@ class PreflightTest(unittest.TestCase):
         rc, rec = self.run_pf("--target", "dev1", "--profiles", "sso-stateless,keycloak")
         self.assertEqual((rc, rec["status"]), (2, "PROFILE_MISMATCH"))
 
+    def test_expected_profiles_without_a_source_are_bad_config(self):
+        # F22: a run with expected profiles must not go on with no way to verify them
+        toml = self.proj / ".test-browser" / "project.toml"
+        old = toml.read_text()
+        toml.write_text('id = "demo"\n')
+        try:
+            rc, rec = self.run_pf("--target", "dev1", "--profiles", "sso-stateless")
+            rc2, rec2 = self.run_pf("--target", "dev1", "--profiles", "")
+        finally:
+            toml.write_text(old)
+        self.assertEqual((rc, rec["status"]), (2, "BAD_CONFIG"))
+        self.assertIn("[profiles]", rec["fix"])
+        self.assertEqual((rc2, rec2["status"]), (0, "OK"))  # no profiles expected: nothing to verify
+
     def test_no_creds_for_actor(self):
         rc, rec = self.run_pf("--target", "dev1", "--actors", "admin,user")
         self.assertEqual((rc, rec["status"]), (2, "NO_CREDS"))

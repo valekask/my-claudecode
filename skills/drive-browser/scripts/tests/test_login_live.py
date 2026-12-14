@@ -173,6 +173,32 @@ class LiveLoginTest(unittest.TestCase):
         snap = subprocess.run(["playwright-cli", f"-s={s}", "snapshot"], capture_output=True, text=True, timeout=60)
         self.assert_no_leak(out1, out2, out3, snap.stdout)
 
+    def test_submit_error_leaves_no_value_in_the_page(self):
+        # F3: a submit selector that no longer matches throws after the fill; both fields must be cleared
+        s = self.session()
+        odd_login = "zz-login-7731"
+        creds = self.cfg / "demo" / "credentials.toml"
+        toml = self.proj / ".test-browser" / "project.toml"
+        old_creds, old_toml = creds.read_text(), toml.read_text()
+        creds.write_text(old_creds + f'[fake.odd]\nlogin = "{odd_login}"\npassword = "{DUMMY_PASSWORD}"\n')
+        toml.write_text(PROJECT_TOML + 'submit = "#no-such-button"\n' + IDENTITY_BEARER)
+        try:
+            with self.env("r-odd"):
+                rc, out = call(s, "--server", "fake", "--actor", "odd", "--json")
+        finally:
+            creds.write_text(old_creds)
+            toml.write_text(old_toml)
+        rec = json.loads(out)
+        self.assertEqual((rc, rec["status"]), (1, "LOGIN_FAILED"), out)
+        self.assertIn("form fill or submit failed", rec["message"])
+        values = subprocess.run(["playwright-cli", f"-s={s}", "--raw", "eval",
+                                 "() => [...document.querySelectorAll('input')].map(i => i.value).join('|')"],
+                                capture_output=True, text=True, timeout=60).stdout
+        snap = subprocess.run(["playwright-cli", f"-s={s}", "snapshot"], capture_output=True, text=True, timeout=60)
+        for o in (out, values, snap.stdout):
+            self.assertNotIn(odd_login, o)
+        self.assert_no_leak(out, values, snap.stdout)
+
     def test_idp_on_other_host_with_callback(self):
         s = self.session()
         with self.env("r-idp"):

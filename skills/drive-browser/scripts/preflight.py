@@ -14,6 +14,8 @@ Checks, in order — the first failure stops:
   PROFILE_MISMATCH         an expected profile (--profiles) is not live (project.toml [profiles]);
                            a subset check: extra live profiles are fine, a scenario names only
                            the profiles it depends on
+  BAD_CONFIG               profiles are expected but project.toml has no [profiles] source (no way
+                           to verify them)
 A login = "manual" server needs no credentials. Profiles that cannot be read without a login
 (HTTP 401/403, not JSON) are NOT a stop: `profiles_live` is null and a note says to read them in
 the logged-in session. No identity, role or version checks (D15); login.py reads the live identity after a
@@ -93,11 +95,21 @@ def preflight(target, actors=(), profiles=None, start_dir=None):
     except tbc.ContextError as e:
         raise Stop(e.code, e.message, e.fix)
     if ctx["mode"] == "legacy":
+        if profiles:
+            raise Stop("BAD_CONFIG", f"the scenarios expect profiles {sorted(profiles)}, but a legacy project "
+                                     "(no project.toml) has no [profiles] source to read them from",
+                       "add .test-browser/project.toml with [profiles], or drop `profiles` from the scenario file")
         return {"status": "OK", "message": f"legacy project; credentials from {ctx['env_file']}", "fix": None,
                 "target": {"name": target, "origin": tbc.origin_of(target) or None}, "login": "form",
                 "writes": None, "profiles_live": None, "notes": ["legacy .env.local in use (one user)"]}
     t = ctx["target"]
     notes = list(ctx.get("warnings") or [])
+    src = ctx.get("profiles") or {}
+    if profiles and not src.get("source"):
+        raise Stop("BAD_CONFIG", f"the scenarios expect profiles {sorted(profiles)}, but project.toml has no "
+                                 "[profiles] source to read them from",
+                   "add [profiles] source = \"/…\" (and field) to .test-browser/project.toml, "
+                   "or drop `profiles` from the scenario file")
     if t["login"] != "manual":
         for actor in actors:
             check_creds(target, actor, start_dir)
@@ -117,7 +129,6 @@ def preflight(target, actors=(), profiles=None, start_dir=None):
         raise Stop("UNREACHABLE", f"{t['origin']} does not answer: {reason}", fix)
 
     live = None
-    src = ctx.get("profiles") or {}
     if profiles is not None and src.get("source"):
         try:
             status, body = http_get(t["origin"] + src["source"])
@@ -138,8 +149,6 @@ def preflight(target, actors=(), profiles=None, start_dir=None):
         else:
             notes.append(f"profiles: not readable without a login (HTTP {status}); read "
                          f"{src['source']} in the logged-in session")
-    elif profiles is not None:
-        notes.append("profiles expected, but project.toml has no [profiles] source; not checked")
 
     return {"status": "OK", "message": None, "fix": None,
             "target": {"name": t["name"], "origin": t["origin"]}, "login": t["login"], "writes": t["writes"],
