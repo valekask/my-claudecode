@@ -127,6 +127,7 @@ Translates a spec into an implementation plan - the **how** for the spec's _what
 
 - Map which files to create or modify; each file has one clear responsibility
 - **Trace callers** - when changing a function's signature or behavior, grep for every caller (direct and indirect) and add them to the file list
+- **Blast radius check** - link every changed file to a requirement from the ticket or proposal, count outside callers, and look for a smaller way when a change is not needed or too big for what it gives. May drop an AC the spec added on its own (marked in the spec), never what the ticket asks. On a release or hotfix base the smallest solution that meets the main goal wins
 
 **Surfacing decisions (before writing tasks):**
 
@@ -198,7 +199,7 @@ The **inline alternative for simple tasks** - works directly from the **spec**, 
 
 - **Input is the spec** (`<task>-<slug>-spec.md`, typically from `brainstorming --agentic`), which must already carry numbered **AC** and a ratified **tier**. This skill reads both and writes neither - `brainstorming` owns that artifact
 - Locate the code, make the change, add unit tests where the project expects them, run the tests covering what you touched, write `<task>-<slug>-result.md`, and emit `Result saved to <abs path>` verbatim so an orchestrator can detect completion
-- **Bails** (`needs full flow`, changing nothing further) when reality departs from the spec - unplanned file or location, unauthorized boundary crossing, shared-code edit, unscoped refactor, a one-way escalator surfacing mid-flight (auth, migration/persisted state, money math), or an ambiguity where two readings produce materially different code. **A bail is a success condition**, not a failure; improvising past one is the failure
+- **Bails** (`needs full flow`, changing nothing further) when reality departs from the spec - unplanned file or location, unauthorized boundary crossing, shared-code edit (on a release or hotfix base even when the spec names it), unscoped refactor, a one-way escalator surfacing mid-flight (auth, migration/persisted state, money math), or an ambiguity where two readings produce materially different code. **A bail is a success condition**, not a failure; improvising past one is the failure
 - **AC aren't traced in this lane** - mapping each AC to a test is the plan phase's job, so here they're browser-proven or waived. Unit tests are still written; the result file says which is which, because downstream `ship` gates read that ledger
 - Owns nothing else: no branch/worktree, no gates or formatting (`polish`), no browser verification (`smoke-test-runner`), no commit/push/PR (`ship` / `open-pr`)
 

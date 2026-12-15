@@ -23,9 +23,9 @@ Invoked as `writing-plans --agentic` (used by an orchestrator running tasks with
 **In `--agentic` mode:**
 
 - **Surface only these**, from the *Surface Decisions* scan below: **critical surface** (auth/permissions, migrations/persisted state, money math), **backend contract** change, a **genuine design fork** (two structurally different approaches that are actually comparable), a **spec gap** the plan cannot resolve without guessing, **scope growth** beyond the spec, an **ADR conflict**, or an **advisor outcome that needs a human** — an objection you would overrule, a *Needs human* answer, or a consult that still failed after its one retry. Nothing reads an `unconfirmed` tag in a plan after it is saved, so in this mode these are asked, never only tagged.
-- **Decide everything else yourself** — reuse vs new, logic location, convention questions, simpler alternatives — and write the decision plus its reasoning into the relevant phase's rationale so it is reviewable after the fact rather than asked about beforehand.
+- **Decide everything else yourself** — reuse vs new, logic location, convention questions, simpler alternatives, what the *Blast Radius Check* leaves out — and write the decision plus its reasoning into the relevant phase's rationale so it is reviewable after the fact rather than asked about beforehand.
 - **Skip the Final Review menu.** When nothing surfaced, save the plan and emit the handoff directly. If something did surface, ask about it, apply the answer, then save.
-- **Never skip** the *Scope Check*, the reuse/behaviour-confirmation reads, or the plan review loop. Autonomy is about who gets asked, not about doing less work.
+- **Never skip** the *Scope Check*, the *Blast Radius Check*, the reuse/behaviour-confirmation reads, or the plan review loop. Autonomy is about who gets asked, not about doing less work.
 
 Without the flag, behave exactly as documented below — the interactive path is unchanged.
 
@@ -70,6 +70,21 @@ When none impose a guard, a single line is the whole block — it is the proof t
 The forced block keeps the scan from being skipped and leaves a visible record. If `docs/adr/README.md` doesn't exist, say so once in the block and note that in the plan section.
 
 This structure informs the task decomposition. Each task should produce self-contained changes that make sense independently.
+
+## Blast Radius Check
+
+Run this on every plan, after the file map and before *Surface Decisions*. It compares the change with the task: a small task that changes a lot of code, or code many others use, is a warning.
+
+1. **Link every changed file to a requirement from the ticket or the proposal** (or a User Technical Note, or a decision the user made in person). An AC the spec added on its own is not enough — it can justify anything. For existing code, count the callers outside the task and mark shared code. Look at size **and** reach: one line in a shared interceptor reaches further than a 40-file rename.
+2. **Ask two questions per file:** does the task need this change? Is it too big for what it gives? A rare, minor issue does not justify a change to shared code.
+3. **Fails either question → find a smaller way:** handle it inside the feature, use an option the shared code already has, or leave it out as a follow-up. Design the smaller way for real — never a weak one written only to be rejected.
+4. **An AC that the spec added on its own may be dropped or narrowed** when it costs too much. Never drop what the ticket, the proposal or the user asks for. Record the reason in the plan, add the follow-up, list the AC as declined, and mark it in the spec so that later phases don't build or test it: append `— **Dropped by the plan:** <reason>` (or `— **Narrowed by the plan:** <new wording>`) to its line. Change nothing else in the spec and keep the numbering.
+
+**Release or hotfix base — keep the blast radius minimal.** Take the base from the caller's prompt or the proposal; its name or the project's docs say whether it is a release or hotfix branch. There the smallest solution that meets the ticket's main goal wins, even if a small, rare issue stays (→ follow-up). Change shared code only when the main goal can't be met without it. On other bases a larger change is fine when its reason is in the table.
+
+When a choice here reaches the user as a question, the smaller solution is the option marked "(Recommended)" unless it can't meet the main goal. When it reaches the advisor, give both options and ask whether a smaller one exists.
+
+Record the result in the plan header's *Blast radius* table.
 
 ## Surface Decisions Before Writing Tasks
 
@@ -125,6 +140,14 @@ Apply user answers when writing tasks. Bake the decision into the relevant phase
 
 **Flow map:**
 - **"[main user question]"** — N files (today: M): 1. `[file]` — [its role in the flow] · 2. …
+
+**Blast radius** (base: `[branch]` — normal | release | hotfix):
+
+| File or area | Needed for (ticket / proposal) | Callers outside the task | Shared | Smaller option, and why not |
+|---|---|---|---|---|
+| `[file]` | [requirement] | [n] | yes / no | [only for shared code or a large change; else —] |
+
+- Left out: [change or AC — reason → follow-up], or "nothing"
 
 **ADRs Reviewed (N matches):**
 - [ADR ID + label] — guard it imposes; the task that preserves it. (Carried forward from the spec's *ADRs Reviewed* section, then refreshed against the live files.)
@@ -189,6 +212,7 @@ At a key moment, consult the `advisor` skill — a subagent on Opus at `max` eff
 - **While planning**, the moment you hit one: a failure / invalid-input / state-lifecycle decision the spec left to the plan (what creates and clears new state, how many places must reset it); your own hedge — about to write "known risk… if X then add Y", "accepted / not fixed", "no precedent in the repo"; a task that leaves part of a named risk uncovered; a shared-library edit for one consumer, or an abstraction added only for testability; a new user-facing AC or state that the spec doesn't have
 - **Before the plan review loop (Medium/Complex)** — one pre-mortem consult: which planned decision fails worst, and does a task or test cover it?
 - Not for decisions the spec already settled, not for anything the code answers, and not for product/scope questions — those go to the user. Max 3 consults per run
+- **Say who really decided.** Write "settled by: the user", or "user approved" in a brief, only for a decision the user made in person. An answer from an orchestrator or an autopilot is "settled by: autopilot" — in a brief it is still open, so the advisor can challenge it
 - Record the outcome in the plan's decision line: "settled by: advisor", or `unconfirmed` plus the advisor's objection when you overrule it. In `--agentic`, an objection, a *Needs human* answer or a failed consult is asked instead (see `--agentic` mode)
 - A failed consult (error, empty or partial reply) follows the advisor skill's *When the consult fails* — never record it as "settled by: advisor"
 
@@ -197,7 +221,7 @@ At a key moment, consult the `advisor` skill — a subagent on Opus at `max` eff
 After writing the complete plan:
 
 1. Dispatch a single plan-document-reviewer subagent (see plan-document-reviewer-prompt.md; `model: sonnet`, `effort: high` on the Agent call) with precisely crafted review context — never your session history. This keeps the reviewer focused on the plan, not your thought process.
-   - Provide: path to the plan document, path to spec document, absolute path to this skill's `module-design.md`
+   - Provide: path to the plan document, path to spec document, path to the proposal, absolute path to this skill's `module-design.md`
 2. If ❌ Issues Found: fix the issues, re-dispatch reviewer for the whole plan
 3. If ✅ Approved: proceed to Final Review
 
