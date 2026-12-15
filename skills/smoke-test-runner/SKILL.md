@@ -2,7 +2,7 @@
 name: smoke-test-runner
 description: Run a smoke scenario file (`<task>-<slug>-smoke-scenarios.json`, from `smoke-test-builder`) in a real browser and write a machine-readable result json (format 1) with a pass/fail/blocked verdict, a failure object for every failed or blocked scenario, and evidence at the chosen level (`--evidence none|fail|full`). Drives the browser via `drive-browser` (preflight, login per actor, navigation). Renders an HTML report only on request. Verify-and-report ONLY — never edits the scenario file, fixes code, ships, or updates trackers. Use at a verify gate or standalone.
 model: sonnet
-effort: high
+effort: medium
 ---
 
 # Smoke-test runner

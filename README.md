@@ -68,6 +68,7 @@ Scaffolds what you're about to work on, in one of two modes. The mode is **state
 
 **Establishes how the app behaves today** in the area a proposal touches, so the spec is decided from facts rather than assumptions about existing behaviour. Writes `<task>-<slug>-discovery.md`. **Facts only** - no approaches, scope calls or AC; those are `brainstorming`'s. **Drives the browser via `drive-browser`** (through the behaviour-checker subagent); owns only _what to check_ and _what the facts are_.
 
+- **Runs on `opus` at `medium` effort** - its facts feed the spec, and a missed or wrong fact costs most later; the browser observation inside it runs on `sonnet` at `medium` (behaviour checker)
 - **Two modes** - **full** (default): observe in the running app and Storybook, then confirm against code, unit tests, ADRs, git lineage, past task artifacts and related repos (e.g. the backend). **`--fast`**: app + Storybook only, for simple tasks
 - **Targets** - the proposal's verification targets first, then ticket links, `.test-browser/` defaults and app-map navigation. A target that doesn't show the thing (a dashboard without the widget in question) is recorded as a mismatch, and a precise **Targets needed** entry asks for a better one - it never blocks or asks mid-run
 - **Every fact has evidence and a strength level** - `confirmed` (two sources agree), `single source` (the evidence line says which), or `conflict` (sources disagree - listed first, never decided silently downstream). No evidence → *Not checked*
@@ -318,6 +319,7 @@ Turns acceptance criteria (a spec, a ticket, an AC list) - or, as a fallback, a 
 - **Target and actor per scenario** - picks the host from the project's server list and the actor from the accounts (`preflight.py --list`) and `project.md`'s roles; cross-app effects get a scenario under the same AC
 - **Safe operations by default** - no delete / disable / soft-delete steps (only "the control is visible and clickable"); edits only on objects the scenario creates; writes only on a server the project's server list marks as writable; never creates, invites, edits or deletes users (an AC that needs it is declined)
 - **Validated** - `validate-scenarios.py` (stdlib) rejects unknown keys and bad shapes; an all-declined file (no scenarios) is valid but never run
+- **Runs on `sonnet` at `high` effort** - mapping AC to observable checks and choosing actor, server and data within the write rules is judgment: a wrong scenario is false coverage nobody sees until UAT; Opus is not needed for it
 
 #### `smoke-test-runner`
 
@@ -328,7 +330,7 @@ Runs a scenario file in a real browser and writes the **result file** (`<task>-<
 - **Evidence levels** - `--evidence none|fail|full` (default `fail`): `fail` keeps one screenshot + console dump per failed / blocked scenario; `full` keeps one screenshot per scenario (region + caption, no annotation in the image) plus up to 5 **Also noticed** paper cuts
 - **Mechanical roll-up** - `result.py init / finalize / validate` derives counts, verdict and summary and checks the file against the scenario file (same scenarios, same fields, same file), a login for every actor that ran and the expected profiles the agent observed per target; `finalize` removes query strings and secret-like values from failure details and validates before it writes, so an invalid result lands as `blocked`, never as a stale `pass`
 - **HTML on demand** - `render-report.py` renders the report later, without a re-run
-- **Runs on `sonnet` at `high` effort** - browser driving is the token-heavy part; a false `pass` is the risk to watch, since the ship gate trusts the verdict
+- **Runs on `sonnet` at `medium` effort (trial)** - browser driving is the token-heavy part; a false `pass` is the risk to watch, since the ship gate trusts the verdict — go back to `high` if a verdict is ever wrong
 
 ### Finishing
 

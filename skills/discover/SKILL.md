@@ -1,7 +1,8 @@
 ---
 name: discover
 description: Establish how the application behaves TODAY in the area a proposal touches — observed in the running app and Storybook, and (full mode, the default) confirmed against code, unit tests, ADRs, git history, past task artifacts and related repos — and write the facts, each with evidence and a strength level, to `<task>-<slug>-discovery.md` so `brainstorming` decides from facts instead of assumptions. Facts only — never decisions, approaches or acceptance criteria. Read-only everywhere except a sandbox the app-map declares. Use after the proposal and before brainstorming; `--fast` limits it to the app + Storybook for simple tasks.
-effort: high
+model: opus
+effort: medium
 ---
 
 # Discover

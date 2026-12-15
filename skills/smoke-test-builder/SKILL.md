@@ -1,6 +1,7 @@
 ---
 name: smoke-test-builder
 description: Turn acceptance criteria (a spec, a ticket, an AC list) — or, as a fallback, a diff — into a smoke scenario file (`<task>-<slug>-smoke-scenarios.json`, format 1) that `smoke-test-runner` executes. Reads the project's `.test-browser/` (README.md, project.md, app-maps, test-data.md on demand) and the server list it points to; picks a target host and an actor per scenario; accounts for every AC (covered or declined with a reason); validates the file with a stdlib script. No browser, no run, no verdict. Use before a browser verify run, or when you need reviewable scenarios for a ticket.
+model: sonnet
 effort: high
 ---
 
