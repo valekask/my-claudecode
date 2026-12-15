@@ -64,7 +64,7 @@ Without a plan there is no approved structure, so **the spec is the structure**.
 
 - a file must be **created**, or code must **live somewhere**, that the spec didn't imply
 - an **import crosses a boundary** the spec didn't authorize
-- **shared code** (anything with consumers outside this task) needs editing and the spec didn't say so
+- **shared code** (anything with consumers outside this task) needs editing and the spec didn't say so — or the base is a **release or hotfix branch**, even when the spec says so: there the plan has to look for a smaller way first. Check this before the first edit
 - the work needs a **refactor** the spec didn't scope
 - a **one-way escalator** surfaces mid-flight that the spec didn't settle: auth/permissions, a migration or persisted state, money/currency math
 - a requirement is **ambiguous** enough that two readings produce materially different code
