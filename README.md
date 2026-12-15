@@ -293,20 +293,20 @@ The **pre-verification quality pass** - the one phase that mutates code after ex
 
 Browser verification is **layered**: `drive-browser` owns the mechanics (preflight, login, driving), `smoke-test-builder` owns _what to test_ (the scenario file), and `smoke-test-runner` owns _running it_ and _what the result means_ (the result file). The split keeps driving knowledge in one place and lets a person review the scenarios before a browser opens.
 
-Project facts live in three layers, never in a skill:
+Project facts live in the project, never in a skill, and any agent can read them:
 
-- **project** (committed) - `<repo>/.test-browser/`: `project.toml` (id, apps → app-maps, login start route + `ready` marker, profile source, local serve), `app-map*.md`, `test-data.md`
-- **external** (not secret) - `~/.config/test-browser/<id>/servers.toml`: servers (`origin`, `writes`, `login = "manual"`) and their actors
-- **personal** (secret) - `~/.config/test-browser/<id>/credentials.toml` (chmod 600): `[<server>.<actor>]` login + password, read **only** by `login.py`
+- **`<repo>/.test-browser/`** (committed, free-form markdown) - `README.md` (the entry point: the apps, where the server list is), `project.md` (auth and sign-in per profile, the logged-in marker, roles, permissions, profiles, write rules), `app-map*.md`, `test-data.md`. Scripts never parse them; the agent reads them and decides
+- **The server list** - one place in the repo that `README.md` points to (for example `docs/MILESTONES.md`): host, purpose, writes allowed, form or manual login
+- **`.test-browser/credentials.toml`** (git-ignored) - `[[account]]` host + actor + login + password, read **only** by `login.py`; a git worktree uses the main working tree's copy
 
 #### `drive-browser`
 
 The **browser-driving primitive** - operates a running web app and observes it: navigate, read the accessibility tree, click/fill/select, capture screenshots + console. **Carries no scenarios, no verdict, and no git/diff knowledge** - those belong to its callers.
 
 - **Driver is the Playwright CLI** (`playwright-cli`) via Bash, no MCP - so it works from any subagent context; `snapshot` returns the accessibility tree as refs to pass to `click`/`fill`
-- **Context-driven, not app-coded** - `tbcontext.py` finds `.test-browser/` and prints the non-secret context (apps, servers, actors); a legacy `.env.local` (one user per project) still works until a project moves
-- **Preflight** (`preflight.py`) - stops early with a reason code and **one fix line**: no project, no server, no credentials, unreachable, profile mismatch
-- **Login without seeing a password** (`login.py`) - one persistent session per server + actor; "logged in" = app host + no password field + not on a callback + the `ready` marker; generic form fill (project selectors override); `REFUSED` with the visible error; max 2 submits per account per run; `login = "manual"` opens a headed window for a person. `playwright-cli fill` echoes values and snapshots show them, so the password goes through a short-lived 0600 `run-code` file instead. `auth.sh` remains as a legacy shim
+- **Context-driven, not app-coded** - the agent reads `.test-browser/README.md` and `project.md`, picks a host and an actor, then runs the scripts; it reads profiles and permissions itself in the logged-in app
+- **Preflight** (`preflight.py --url --actors`) - stops early with a reason code and **one fix line**: bad URL, no account for the host + actor, unreachable; `--list` names the hosts and actors that have an account, never a value
+- **Login without seeing a password** (`login.py <session> --url --actor [--ready]`) - one persistent session per host + actor; "logged in" = the `--url` host + a settled page + no password field + not on a callback + the `--ready` marker; types only on a plain login form, on the `--url` origin or the sign-in host the app redirected to; `REFUSED` with the visible error; max 2 failed submits per account; `--manual` opens a headed window for a person. `playwright-cli fill` echoes values and snapshots show them, so the password goes through a short-lived 0600 `run-code` file instead
 - **Reaper** (`kill-playwright-browsers.sh`) - kills only the named Playwright sessions, never a real Chrome
 - **Theme-proof selectors** - ARIA role + accessible name first, then `data-testid`, then semantic classes, structural CSS last
 
@@ -315,9 +315,9 @@ The **browser-driving primitive** - operates a running web app and observes it: 
 Turns acceptance criteria (a spec, a ticket, an AC list) - or, as a fallback, a diff - into a **scenario file** (`<task>-<slug>-smoke-scenarios.json`, format 1). **No browser.**
 
 - **Every AC is accounted for** - covered by a scenario (`covers`) or declined with a reason; an observable AC with no UI yet still gets a scenario, so it fails
-- **Target and actor per scenario** - picks the actor from the server's actors and the app-map's roles; cross-app effects get a scenario under the same AC
-- **Safe operations by default** - no delete / disable / soft-delete steps (only "the control is visible and clickable"); edits only on objects the scenario creates; writes only on a `writes = true` server; never creates, invites, edits or deletes users (an AC that needs it is declined)
-- **Validated** - `validate-scenarios.py` (stdlib) rejects unknown keys and bad shapes; `--context` checks servers and actors; an all-declined file (no scenarios) is valid but never run
+- **Target and actor per scenario** - picks the host from the project's server list and the actor from the accounts (`preflight.py --list`) and `project.md`'s roles; cross-app effects get a scenario under the same AC
+- **Safe operations by default** - no delete / disable / soft-delete steps (only "the control is visible and clickable"); edits only on objects the scenario creates; writes only on a server the project's server list marks as writable; never creates, invites, edits or deletes users (an AC that needs it is declined)
+- **Validated** - `validate-scenarios.py` (stdlib) rejects unknown keys and bad shapes; an all-declined file (no scenarios) is valid but never run
 
 #### `smoke-test-runner`
 
@@ -326,7 +326,7 @@ Runs a scenario file in a real browser and writes the **result file** (`<task>-<
 - **Safety rule on shared servers** - change only what this run created; never create, invite, edit or delete users; ask before any delete or disable; log every created object in `created`
 - **Result for an agent first** - `verdict` / `summary`, and a `failure` object (step, selector, url, max 5 console errors, failed requests without queries or headers) on every failed or blocked scenario, at every evidence level
 - **Evidence levels** - `--evidence none|fail|full` (default `fail`): `fail` keeps one screenshot + console dump per failed / blocked scenario; `full` keeps one screenshot per scenario (region + caption, no annotation in the image) plus up to 5 **Also noticed** paper cuts
-- **Mechanical roll-up** - `result.py init / finalize / validate` derives counts, verdict and summary and checks the file against the scenario file (same scenarios, same fields, same file); `finalize` validates before it writes, so an invalid result lands as `blocked`, never as a stale `pass`
+- **Mechanical roll-up** - `result.py init / finalize / validate` derives counts, verdict and summary and checks the file against the scenario file (same scenarios, same fields, same file), a login for every actor that ran and the expected profiles the agent observed per target; `finalize` removes query strings and secret-like values from failure details and validates before it writes, so an invalid result lands as `blocked`, never as a stale `pass`
 - **HTML on demand** - `render-report.py` renders the report later, without a re-run
 - **Runs on `sonnet` at `high` effort** - browser driving is the token-heavy part; a false `pass` is the risk to watch, since the ship gate trusts the verdict
 

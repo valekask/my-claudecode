@@ -20,14 +20,14 @@ Agent tool (general-purpose, model: sonnet, effort: medium):
 
     **Checks:** [numbered list — C-1, C-2, … — each a behaviour to observe]
     **Targets:** [URLs / routes / Storybook story URLs, each with what it's for]
-    **Server + actor:** [a server name from servers.toml (or `local`) + the actor to log in as —
+    **Server + actor:** [a host from the project's server list (or the local serve URL) + the actor to log in as —
                         or `none (Storybook)` when every target is a Storybook story]
     **Evidence dir:** [<task dir>/assets/discovery/]
 
     ## Process
 
     1. Load the `drive-browser` skill (Skill tool) and drive the app with it — its preflight,
-       `login.py` (one session per server + actor), and selector rules apply. Never read
+       `login.py` (one session per host + actor), and selector rules apply. Never read
        credentials. A preflight or login stop (`NO_CREDS`, `REFUSED`, `UNREACHABLE`, …) →
        every check on that app is `not checked` with that code and its fix line; stop.
        **Storybook targets** (`Server + actor: none (Storybook)`, or a target the list marks as a

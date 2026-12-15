@@ -19,26 +19,30 @@ scenario fails; else `blocked` when any is blocked; else `pass` (skipped and kno
 finalize validates the new result before it writes it; an invalid result is written with verdict
 `blocked` (summary "blocked — invalid result …"), so a stale or wrong `pass` never stays on disk.
 validate checks the result against its scenario file (`scenarios_file`, relative to the result), which
-must exist and be valid JSON: the same ids, and per scenario the same title, actor, expected, covers,
-role, permissions and target; `declined_ac` unchanged; and, when init recorded it, the same file
-content (`scenarios_sha256`). A login failure in `auth` or a known profile mismatch must have stopped
-the run (preflight not OK).
+must exist and pass the builder's validate-scenarios.py: the same file content (`scenarios_sha256`), the
+same ids, and per scenario the same title, actor, expected, covers, role, permissions and target;
+`declined_ac` unchanged; and `finished` set. Every pass / fail / known scenario needs a REUSED or LOGGED_IN
+login of its actor in `auth`, and the profiles the scenario file expects for its target observed live in
+`environment.profiles.<target>`. A login failure in `auth` must have stopped the run (preflight not OK).
 
 Cross-server scenarios (a scenario with its own `target`): init copies the target into the row, and the
-actor key in `auth` and `environment.identity` is `<server>.<actor>` for them (plain `<actor>` for the
+actor key in `auth` and `environment.identity` is `<target>.<actor>` for them (plain `<actor>` for the
 run's target), so the same actor name on two servers never shares one record.
 
-Identity (D37), optional keys, still format 1:
+What the agent observed in the app (project.md says where to read it), still format 1:
+  environment.profiles.<target> = [..]   the live profiles of that target
   environment.identity.<actor> = {"permissions": [..] | null, "roles"?: [..], "error"?: "…"}
-                                 the live identity login.py read for the actor (null + error: not read)
+                                 the logged-in account's permissions (null + error: not read)
   scenario "role", "permissions"  copied from the scenario file by init
   scenario "role_note"            set by the runner when the actor's live permissions differ from the
                                  usual set of the scenario's role; the status is judged by the permissions
 A scenario whose `permissions` disagree with its actor's live permissions and that has no role_note
 is a WARN.
 
-Failure objects hold only step, step_text, selector, url, console, requests (D32); failure.url has no
-query string, and a console line or a URL that carries a code, a token, a state or a bearer is an ERROR.
+Failure objects hold only step, step_text, selector, url, console, requests (D32): no query string
+anywhere in them, and no code, token, state or bearer. validate reports them as ERRORs; finalize first
+removes them (and a secret-like query from a scenario url) and says so in a WARN, so a secret never goes
+back to disk.
 
 validate prints `OK <file>: <summary>` or `ERROR …` lines (+ `WARN …`). Exit 0 valid, 1 invalid,
 2 unreadable. Unknown top-level keys (for example `tree`) are allowed: consumers ignore them.
@@ -47,6 +51,7 @@ validate prints `OK <file>: <summary>` or `ERROR …` lines (+ `WARN …`). Exit
 import argparse
 import datetime as dt
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -61,13 +66,16 @@ PREFLIGHT_CODES = {"OK", "NO_PROJECT", "BAD_CONFIG", "NO_SERVER", "NO_CREDS", "U
 LOGIN_TO_PREFLIGHT = {"REFUSED": "LOGIN_REFUSED", "MANUAL_NEEDED": "LOGIN_FAILED"}
 AUTH_CODES = {"REUSED", "LOGGED_IN", "REFUSED", "LOGIN_FAILED", "MANUAL_NEEDED", "UNREACHABLE",
               "NO_CREDS", "NOT_USED"}
-AUTH_OK = {"REUSED", "LOGGED_IN", "NOT_USED"}
+AUTH_OK = {"REUSED", "LOGGED_IN", "NOT_USED"}  # NOT_USED: an actor no scenario ran with
+LOGGED_IN = {"REUSED", "LOGGED_IN"}
 FAILURE_KEYS = ("step", "step_text", "selector", "url", "console", "requests")
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
-SENSITIVE = re.compile(r"[?&#;](code|token|access_token|id_token|refresh_token|state|session_state|"
-                       r"password|passwd|pwd|secret|api_key|apikey|sid)=", re.I)
-SECRET_TEXT = re.compile(SENSITIVE.pattern + r"|\bBearer\s+[\w.~+/=-]{8,}|\beyJ[\w-]{8,}\.[\w-]{8,}", re.I)
+SECRET_KEY = re.compile(r"(?<![\w-])(code|token|access_token|id_token|refresh_token|state|session_state|"
+                        r"password|passwd|pwd|secret|api_key|apikey|sid)=(?!\*\*\*)[^\s&#\"']*", re.I)
+SECRET_VALUE = re.compile(r"\bBearer\s+(?!\*\*\*)[\w.~+/=-]{8,}|\beyJ[\w-]{8,}\.[\w-]{8,}[\w.-]*", re.I)
+QUERY = re.compile(r"((?:https?://|/)[^\s?#\"']*(?:#[^\s?\"']*)?)\?[^\s#\"']*")  # a URL or path with a query
 SAME_AS_SOURCE = ("title", "actor", "expected", "covers", "role", "permissions", "target")
+BUILDER_VALIDATOR = Path(__file__).resolve().parents[2] / "smoke-test-builder" / "scripts" / "validate-scenarios.py"
 REQUIRED = ("format", "id", "scenarios_file", "verdict", "summary", "preflight", "target", "auth",
             "evidence_level", "counts", "scenarios", "declined_ac", "created", "also_noticed",
             "live_fallbacks", "videos", "started", "finished")
@@ -97,7 +105,7 @@ def tally(doc):
 
 
 def actor_key(s, main_target=None):
-    """The key of a scenario's actor in `auth` and `environment.identity`: `<server>.<actor>` for a
+    """The key of a scenario's actor in `auth` and `environment.identity`: `<target>.<actor>` for a
     scenario with its own target (another server), else `<actor>`. None when the actor is not text."""
     actor = s.get("actor") if isinstance(s, dict) else None
     if not isinstance(actor, str):
@@ -161,7 +169,7 @@ def init(scenarios_path, out_dir, target=None, origin=None, evidence="fail", pre
         "summary": "",
         "preflight": pf,
         "target": {"name": target or sc.get("target"), "origin": origin},
-        "environment": {"profiles": None, "profiles_expected": sc.get("profiles")},
+        "environment": {"profiles": {}, "identity": {}},
         "auth": {},
         "evidence_level": evidence,
         "counts": {},
@@ -204,15 +212,27 @@ def _iso(v):
         return False
 
 
+def _secret(text):
+    return bool(SECRET_KEY.search(text) or SECRET_VALUE.search(text))
+
+
 def _check_url(where, url, errs, query=True):
     if url is None:
         return
     if not isinstance(url, str):
         errs.append(f"{where}: must be a string or null")
-    elif SECRET_TEXT.search(url):
-        errs.append(f"{where}: carries a secret-like query value (code=/token=/state=…); drop the query")
-    elif not query and urlsplit(url).query:
-        errs.append(f"{where}: no query string in a failure (D32); keep scheme, host, path and hash")
+        return
+    try:
+        parts = urlsplit(url)
+        parts.port
+    except ValueError:
+        errs.append(f"{where}: not a valid URL")
+        return
+    if _secret(url):
+        errs.append(f"{where}: carries a secret-like value (code=/token=/state=/Bearer …); drop the query")
+    elif not query and (parts.query or "?" in parts.fragment):
+        errs.append(f"{where}: no query string in a failure (D32), a hash route's included; keep scheme, host, "
+                    "path and the hash path")
 
 
 def _check_evidence(where, items, base, check_files, errs):
@@ -267,9 +287,9 @@ def _check_failure(where, f, errs):
         for i, line in enumerate(con):
             if not isinstance(line, str) or len(line) > 300:
                 errs.append(f"{where}.console[{i}]: must be a string of max 300 chars")
-            elif SECRET_TEXT.search(line):
-                errs.append(f"{where}.console[{i}]: carries a secret-like value (code=/token=/Bearer …); "
-                            "cut it from the line")
+            elif _secret(line) or QUERY.search(line):
+                errs.append(f"{where}.console[{i}]: carries a query string or a secret-like value "
+                            "(code=/token=/Bearer …); cut it from the line")
     req = f.get("requests", [])
     if not isinstance(req, list):
         errs.append(f"{where}.requests: must be a list")
@@ -389,20 +409,14 @@ def validate(doc, base, check_files=True, scenarios_doc=None, scenarios_sha=None
         errs.append("$.environment: must be an object")
     env = env if isinstance(env, dict) else {}
     identity = _check_identity(env.get("identity"), errs)
-    live_p, want_p = env.get("profiles"), env.get("profiles_expected")
-    ran = any(isinstance(s, dict) and s.get("status") in ("pass", "fail", "known") for s in _list(doc.get("scenarios")))
-    if isinstance(want_p, list) and want_p and ran and not stopped:
-        if not isinstance(live_p, list):
-            errs.append("$.environment.profiles: not recorded, but profiles are expected — read them, or stop "
-                        "with PROFILE_MISMATCH when they cannot be read")
-        else:
-            missing = sorted({str(x) for x in want_p} - {str(x) for x in live_p})
-            if missing:
-                errs.append(f"$.environment.profiles: expected {missing} not live — a PROFILE_MISMATCH stop, "
-                            "not a run")
+    live_profiles = env.get("profiles", {})
+    if not isinstance(live_profiles, dict) or not all(
+            isinstance(v, list) and all(_text(x) for x in v) for v in live_profiles.values()):
+        errs.append("$.environment.profiles: must be an object target → [observed profiles]")
+        live_profiles = {}
     for k in ("started", "finished"):
         if k == "finished" and doc.get(k) is None:
-            warns.append("$.finished: not set yet (run finalize)")
+            errs.append("$.finished: not set (run finalize)")
         elif k in doc and not _iso(doc[k]):
             errs.append(f"$.{k}: must be an ISO-8601 time")
 
@@ -434,11 +448,15 @@ def validate(doc, base, check_files=True, scenarios_doc=None, scenarios_sha=None
             errs.append(f"{w}.covers: must be a list of strings")
         if "target" in s and not _text(s["target"]):
             errs.append(f"{w}.target: must be a server name or URL")
-        _check_role(w, s, identity, errs, warns, actor_key(s, main_target))
+        key = actor_key(s, main_target)
+        _check_role(w, s, identity, errs, warns, key)
         if st in ("pass", "fail", "known"):
             for k in ("expected", "actual"):
                 if not _text(s.get(k)):
                     errs.append(f"{w}.{k}: required on a {st} scenario")
+            if isinstance(auth, dict) and auth.get(key) not in LOGGED_IN:
+                errs.append(f"{w}: ran as '{key}', but $.auth.{key} is {auth.get(key)!r} — record the login "
+                            "outcome (REUSED / LOGGED_IN) of every account a scenario ran with")
         if st in ("blocked", "skipped") and not _text(s.get("reason")):
             errs.append(f"{w}.reason: required on a {st} scenario")
         if st == "blocked" and s.get("reason") == "not run" and not stopped:
@@ -496,6 +514,7 @@ def validate(doc, base, check_files=True, scenarios_doc=None, scenarios_sha=None
     if isinstance(scenarios_doc, dict):
         src = {s.get("id"): s for s in _list(scenarios_doc.get("scenarios"))
                if isinstance(s, dict) and _text(s.get("id"))}
+        _check_profiles(scs, src, scenarios_doc, main_target, live_profiles, stopped, errs)
         want = list(src)
         missing = [x for x in want if x not in ids]
         extra = [x for x in ids if x not in want]
@@ -512,18 +531,41 @@ def validate(doc, base, check_files=True, scenarios_doc=None, scenarios_sha=None
                             "— the result must describe the scenario that was reviewed")
         if (scenarios_doc.get("declined_ac") or []) != (doc.get("declined_ac") or []):
             errs.append("$.declined_ac: must be the scenario file's declined_ac, unchanged")
-        if scenarios_sha and _text(doc.get("scenarios_sha256")) and doc["scenarios_sha256"] != scenarios_sha:
-            errs.append("$.scenarios_sha256: the scenario file changed after this run started — run it again")
+        if scenarios_sha and doc.get("scenarios_sha256") != scenarios_sha:
+            errs.append("$.scenarios_sha256: missing, or the scenario file changed after this run started — "
+                        "run it again")
     return errs, warns
 
 
+def _check_profiles(scs, src, scenarios_doc, main_target, live, stopped, errs):
+    """Every executed scenario's expected profiles (from the reviewed file) are observed live on its target."""
+    if stopped:
+        return
+    missing = {}
+    for s in scs:
+        if not isinstance(s, dict) or s.get("status") not in ("pass", "fail", "known") or s.get("id") not in src:
+            continue
+        sc = src[s["id"]]
+        own = isinstance(sc.get("target"), str) and sc["target"] != main_target
+        want = set(_list(sc.get("profiles"))) | (set() if own else set(_list(scenarios_doc.get("profiles"))))
+        target = sc["target"] if own else main_target
+        have = live.get(target)
+        gap = want - set(have or []) if have is not None else want
+        if gap:
+            missing.setdefault(str(target), (have is None, set()))[1].update(gap)
+    for target, (unread, gap) in sorted(missing.items()):
+        errs.append(f"$.environment.profiles.{target}: " + (
+            "not recorded, but the scenarios expect profiles — read them, or stop with PROFILE_MISMATCH"
+            if unread else f"expected {sorted(gap)} not live — a PROFILE_MISMATCH stop, not a run"))
+
+
 def _differs(k, row, src):
-    """True when a result row changed a field the reviewed scenario fixed. `expected` and `covers` may be
-    left out of a row (nothing is claimed then); every other field must match when either side has it."""
-    if k in ("expected", "covers") and k not in row:
+    """True when a result row changed a field the reviewed scenario fixed. `expected` may be left out of
+    a row; an omitted `covers` is an empty list. Values are compared as they are (no conversion)."""
+    if k == "expected" and k not in row:
         return False
     if k == "covers":
-        return list(row.get(k) or []) != list(src.get(k) or [])
+        return (row.get(k) or []) != (src.get(k) or [])
     return (k in row or k in src) and row.get(k) != src.get(k)
 
 
@@ -542,7 +584,78 @@ def load_scenarios(path, doc):
         return None, f"$.scenarios_file: not valid JSON: {sp}", None
     if not isinstance(sc, dict):
         return None, f"$.scenarios_file: must hold one JSON object: {sp}", None
+    problems = builder_errors(sc)
+    if problems:
+        return None, f"$.scenarios_file: not a valid scenario file ({'; '.join(problems[:3])})", None
     return sc, None, hashlib.sha256(raw).hexdigest()
+
+
+def builder_errors(sc):
+    """The builder's validate-scenarios.py errors for the scenario file ([] when the builder is not installed
+    next to this skill — then only the comparison below checks it)."""
+    if not BUILDER_VALIDATOR.is_file():
+        return []
+    spec = importlib.util.spec_from_file_location("validate_scenarios", BUILDER_VALIDATOR)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.validate(sc)[0]
+
+
+def scrub_text(text, query=True):
+    """`text` without secret-like values (key=***, Bearer ***) and, with `query`, without URL query strings.
+    → (text, number of changes)"""
+    n = 0
+    for rx, repl in ((SECRET_KEY, lambda m: m.group(1) + "=***"), (SECRET_VALUE, "***"),
+                     *(((QUERY, r"\1"),) if query else ())):
+        text, k = rx.subn(repl, text)
+        n += k
+    return text, n
+
+
+def scrub_url(url):
+    """A failure URL without its query string (also a hash route's). → (url, changed)"""
+    try:
+        p = urlsplit(url)
+    except ValueError:
+        return url, False
+    frag = p.fragment.split("?", 1)[0]
+    if not p.query and frag == p.fragment:
+        return url, False
+    return p._replace(query="", fragment=frag).geturl(), True
+
+
+def scrub_failure(f):
+    """Remove query strings and secret-like values from one failure object in place. → number of changes"""
+    if not isinstance(f, dict):
+        return 0
+    n = 0
+    if isinstance(f.get("url"), str):
+        f["url"], changed = scrub_url(f["url"])
+        f["url"], k = scrub_text(f["url"])
+        n += changed + k
+    if isinstance(f.get("console"), list):
+        for i, line in enumerate(f["console"]):
+            if isinstance(line, str):
+                f["console"][i], k = scrub_text(line)
+                n += k
+    for r in _list(f.get("requests")):
+        if isinstance(r, dict) and isinstance(r.get("path"), str) and ("?" in r["path"] or "#" in r["path"]):
+            r["path"] = re.split(r"[?#]", r["path"], maxsplit=1)[0] or "/"
+            n += 1
+    return n
+
+
+def scrub(doc):
+    """Scrub every failure object and every scenario url that holds a secret. → number of changes"""
+    n = 0
+    for s in _list(doc.get("scenarios")):
+        if not isinstance(s, dict):
+            continue
+        n += scrub_failure(s.get("failure"))
+        if isinstance(s.get("url"), str) and _secret(s["url"]):
+            s["url"], k = scrub_text(s["url"], query=False)
+            n += k
+    return n
 
 
 def load_pair(path):
@@ -595,7 +708,11 @@ def finalize(path, check_files):
     doc["counts"], doc["verdict"], doc["summary"] = roll_up(doc)
     if not doc.get("finished"):
         doc["finished"] = now()
+    scrubbed = scrub(doc)
     errs, warns = check(path, doc, check_files)
+    if scrubbed:
+        warns.append(f"finalize removed {scrubbed} query string(s) or secret-like value(s) from the failure "
+                     "details — do not copy them next time (D32)")
     if errs:
         doc["verdict"] = "blocked"
         doc["summary"] = f"blocked — invalid result ({len(errs)} error{'s' if len(errs) != 1 else ''}); " \

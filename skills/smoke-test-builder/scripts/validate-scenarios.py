@@ -1,35 +1,30 @@
 #!/usr/bin/env python3
 """Validate a smoke scenario file (format 1, D17). Python stdlib only.
 
-  validate-scenarios.py <task>-<slug>-smoke-scenarios.json [--context]
+  validate-scenarios.py <task>-<slug>-smoke-scenarios.json
 
 Shape:
   {
     "format": 1,                                   required, 1
     "id": "FNA-15986-smoke",                       required
     "source": "FNA-15986 spec AC-1..AC-6",         optional: where the scenarios came from
-    "target": "dev1",                              required: a servers.toml name, or a URL
-    "profiles": ["sso-stateless"],                 optional: the runner stops when one is not live
+    "target": "dev1.example.com",                  required: a host of the server list, or a URL
+    "profiles": ["sso-stateless"],                 optional: the runner stops when one is not live (it reads them)
     "scenarios": [                                 required, at least one — or empty when every AC is
                                                    declined (an all-declined record: nothing to run)
       { "id": "S1", "title": "…", "actor": "admin", "route": "/users",
         "covers": ["AC-1"],                        optional
         "role": "admin",                           optional: the product role the scenario is written for
-                                                   (a role of the app-map's Roles table, D37)
+                                                   (a role of project.md's Roles table)
         "permissions": {"PERM_USER_INVITE": true}, optional: the permissions the expected result depends
                                                    on; true = the role has it, false = it does not
         "steps": ["Open Admin → Users."],          required, at least one
         "expected": "…",                           required
-        "target": "dev3", "profiles": [] }         optional: a cross-server scenario
+        "target": "dev3.example.com", "profiles": [] }   optional: a cross-server scenario
     ],
     "declined_ac": [ { "id": "AC-4", "reason": "needs email" } ]   optional
   }
 Unknown keys are errors (the builder is the only writer; a typo must not pass).
-
---context: also check, from the current dir, that each target is a server in servers.toml and
-each actor is listed under [<server>.actors], and — for a scenario with `permissions`, when the project
-has [identity] — that the actor's cached live permissions match them (warnings only; needs the
-drive-browser skill; the cache is written by drive-browser's login.py).
 
 Prints `OK <file>: <n> scenarios, <m> declined` (+ "— all AC declined, nothing to run" for an
 all-declined record) or one `ERROR <where>: <what>` line per problem,
@@ -150,62 +145,9 @@ def validate(doc):
     return errs, warns
 
 
-def context_warnings(doc, start=None):
-    here = Path(__file__).resolve()
-    sys.path.insert(0, str(here.parents[2] / "drive-browser" / "scripts"))
-    try:
-        import tbcontext as tbc
-    except ImportError:
-        return ["--context: drive-browser scripts not found next to this skill; not checked"]
-    try:
-        ctx = tbc.context(start)
-    except tbc.ContextError as e:
-        return [f"--context: {e.code} {e.message}"]
-    if ctx["mode"] != "project":
-        return ["--context: legacy project (no project.toml); servers and actors not checked"]
-    out = []
-    scs = [s for s in doc.get("scenarios") or [] if isinstance(s, dict)]
-    pairs = [(s.get("target") or doc.get("target"), s) for s in scs if "target" not in s]
-    pairs += [(s.get("target"), s) for s in scs if "target" in s]
-    for target, s in pairs:
-        actor, sid = s.get("actor"), s.get("id")
-        if not is_text(target):
-            continue
-        try:
-            name, srv = tbc.resolve_target(tbc.load_servers(ctx["id"]), target, ctx["id"])
-        except tbc.ContextError as e:
-            out.append(f"{sid}: {e.code} {e.message}")
-            continue
-        if srv["actors"] and actor not in srv["actors"]:
-            out.append(f"{sid}: actor '{actor}' is not listed under [{name}.actors] "
-                       f"(known: {', '.join(sorted(srv['actors']))})")
-        out += permission_warnings(s, ctx, name)
-    return list(dict.fromkeys(out))
-
-
-def permission_warnings(s, ctx, server):
-    """A scenario's `permissions` vs the actor's cached live permissions (D37)."""
-    perms = s.get("permissions")
-    if not isinstance(perms, dict) or not ctx.get("identity"):
-        return []
-    import tbcontext as tbc
-    sid, actor = s.get("id"), s.get("actor")
-    live = tbc.read_cached_identity(ctx["dir"], server, actor)
-    if live is None:
-        return [f"{sid}: no live permissions cached for {server}.{actor}; run drive-browser login.py "
-                f"{ctx['id']}-{server}-{actor} --server {server} --actor {actor} to read them"]
-    have = set(live["permissions"])
-    wrong = [f"{p} {'missing' if want else 'present'}" for p, want in sorted(perms.items()) if (p in have) != want]
-    if not wrong:
-        return []
-    return [f"{sid}: actor '{actor}' on {server} does not cover the scenario live ({', '.join(wrong)}; "
-            f"read {live.get('read_at')}) — pick another actor or decline the AC"]
-
-
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("file")
-    ap.add_argument("--context", action="store_true", help="also check targets and actors against servers.toml")
     a = ap.parse_args(argv)
     try:
         doc = json.loads(Path(a.file).read_text())
@@ -213,8 +155,6 @@ def main(argv=None):
         print(f"ERROR {a.file}: cannot read JSON: {e}")
         return 2
     errs, warns = validate(doc)
-    if a.context and not errs:
-        warns += context_warnings(doc)
     for e in errs:
         print(f"ERROR {e}")
     for w in warns:

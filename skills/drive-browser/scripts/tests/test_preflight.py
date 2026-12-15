@@ -4,132 +4,74 @@ import io
 import json
 import unittest
 from contextlib import redirect_stdout
-from pathlib import Path
 
 from fakeapp import FakeApp
-from helpers import DUMMY_PASSWORD, EnvPatch, make_project, tmpdir
+from helpers import DUMMY_PASSWORD, Cwd, account, make_project, tmpdir
 
 import preflight
 
 
-def call(*argv):
+def call(*argv, as_json=True):
     buf = io.StringIO()
     with redirect_stdout(buf):
-        rc = preflight.main(list(argv) + ["--json"])
-    return rc, json.loads(buf.getvalue())
+        rc = preflight.main(list(argv) + (["--json"] if as_json else []))
+    out = buf.getvalue()
+    return rc, json.loads(out) if as_json else out
 
 
 class PreflightTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.app = FakeApp(profiles=["sso-stateless", "embedded-auth-server"]).__enter__()
+        cls.app = FakeApp().__enter__()
         cls.d = tmpdir()
-        p = cls.app.port
-        project = ('id = "demo"\n[profiles]\nsource = "/rest/environment"\nfield = "profiles"\n'
-                   '[local]\nserve = "npx nx serve demo --port {port}"\nneeds = "a backend on :8080"\n')
-        servers = (f'[dev1]\norigin = "http://localhost:{p}"\nwrites = true\n'
-                   f'[gw]\norigin = "http://localhost:{p}"\nlogin = "manual"\n'
-                   '[local]\norigin = "http://127.0.0.1:9"\n'
-                   '[local-4201]\norigin = "http://127.0.0.1:9"\n'
-                   '[mybox]\norigin = "http://localhost:9"\n'
-                   '[remote]\norigin = "http://remote.invalid:9"\n')
-        creds = f'[dev1.admin]\nlogin = "a"\npassword = "{DUMMY_PASSWORD}"\n'
-        cls.proj, cls.cfg = make_project(cls.d.name, project, servers, creds)
-        cls.env = EnvPatch(TEST_BROWSER_CONFIG_HOME=cls.cfg, TEST_BROWSER_STATE_DIR=Path(cls.d.name) / "s")
-        cls.env.__enter__()
+        cls.url = f"http://localhost:{cls.app.port}/app"
+        creds = account(f"localhost:{cls.app.port}", "admin") + account("localhost", "viewer", "v", "CHANGE_ME")
+        cls.proj = make_project(cls.d.name, creds)
+        cls.cwd = Cwd(cls.proj)
+        cls.cwd.__enter__()
 
     @classmethod
     def tearDownClass(cls):
-        cls.env.__exit__()
+        cls.cwd.__exit__()
         cls.app.__exit__()
         cls.d.cleanup()
 
-    def run_pf(self, *argv):
-        return call("--dir", str(self.proj), *argv)
+    def test_ok(self):
+        rc, rec = call("--url", self.url, "--actors", "admin")
+        self.assertEqual((rc, rec["status"], rec["host"], rec["actors"]), (0, "OK", "localhost", ["admin"]))
 
-    def test_ok_with_profiles_match(self):
-        rc, rec = self.run_pf("--target", "dev1", "--actors", "admin",
-                              "--profiles", "embedded-auth-server,sso-stateless")
-        self.assertEqual(rc, 0, rec)
-        self.assertEqual(rec["status"], "OK")
-        self.assertEqual(rec["target"]["name"], "dev1")
-        self.assertTrue(rec["writes"])
-        self.assertEqual(sorted(rec["profiles_live"]), ["embedded-auth-server", "sso-stateless"])
+    def test_manual_server_needs_no_actors(self):
+        rc, rec = call("--url", self.url)
+        self.assertEqual((rc, rec["status"]), (0, "OK"))
 
-    def test_profile_mismatch(self):
-        rc, rec = self.run_pf("--target", "dev1", "--profiles", "keycloak")
-        self.assertEqual((rc, rec["status"]), (2, "PROFILE_MISMATCH"))
-        self.assertIn("expect", rec["message"])
-        self.assertIn("missing: ['keycloak']", rec["message"])
-        self.assertTrue(rec["fix"])
+    def test_no_creds_for_an_actor(self):
+        for actor, want in (("user", "no account for localhost + user"), ("viewer", "placeholder")):
+            rc, rec = call("--url", self.url, "--actors", f"admin,{actor}")
+            self.assertEqual((rc, rec["status"]), (2, "NO_CREDS"))
+            self.assertIn(want, rec["message"])
+            self.assertIn('actor = "' + actor + '"', rec["fix"])
+            self.assertNotIn(DUMMY_PASSWORD, json.dumps(rec))
 
-    def test_expected_profiles_are_a_subset_of_live(self):
-        # regression: an exact set match stopped a run on a server with extra profiles
-        rc, rec = self.run_pf("--target", "dev1", "--profiles", "sso-stateless")
-        self.assertEqual(rc, 0, rec)
-        self.assertEqual(sorted(rec["profiles_live"]), ["embedded-auth-server", "sso-stateless"])
-        rc, rec = self.run_pf("--target", "dev1", "--profiles", "sso-stateless,keycloak")
-        self.assertEqual((rc, rec["status"]), (2, "PROFILE_MISMATCH"))
-
-    def test_expected_profiles_without_a_source_are_bad_config(self):
-        # F22: a run with expected profiles must not go on with no way to verify them
-        toml = self.proj / ".test-browser" / "project.toml"
-        old = toml.read_text()
-        toml.write_text('id = "demo"\n')
-        try:
-            rc, rec = self.run_pf("--target", "dev1", "--profiles", "sso-stateless")
-            rc2, rec2 = self.run_pf("--target", "dev1", "--profiles", "")
-        finally:
-            toml.write_text(old)
-        self.assertEqual((rc, rec["status"]), (2, "BAD_CONFIG"))
-        self.assertIn("[profiles]", rec["fix"])
-        self.assertEqual((rc2, rec2["status"]), (0, "OK"))  # no profiles expected: nothing to verify
-
-    def test_no_creds_for_actor(self):
-        rc, rec = self.run_pf("--target", "dev1", "--actors", "admin,user")
-        self.assertEqual((rc, rec["status"]), (2, "NO_CREDS"))
-        self.assertIn("[dev1.user]", rec["fix"])
-        self.assertNotIn(DUMMY_PASSWORD, json.dumps(rec))
-
-    def test_manual_server_skips_creds(self):
-        rc, rec = self.run_pf("--target", "gw", "--actors", "nobody")
-        self.assertEqual(rc, 0, rec)
-        self.assertEqual(rec["login"], "manual")
-
-    def test_unknown_server(self):
-        rc, rec = self.run_pf("--target", "dev9")
-        self.assertEqual((rc, rec["status"]), (2, "NO_SERVER"))
-
-    def test_local_unreachable_gives_serve_command(self):
-        rc, rec = self.run_pf("--target", "local")
+    def test_unreachable(self):
+        rc, rec = call("--url", "http://127.0.0.1:9/")
         self.assertEqual((rc, rec["status"]), (2, "UNREACHABLE"))
-        self.assertIn("start the app: npx nx serve demo --port 9", rec["fix"])
-        self.assertIn("a backend on :8080", rec["fix"])
+        self.assertIn("VPN", rec["fix"])
 
-    def test_local_named_and_localhost_servers_give_serve_command_with_port(self):
-        # regression: only a server named exactly `local` got the serve line
-        for name in ("local-4201", "mybox"):
-            rc, rec = self.run_pf("--target", name)
-            self.assertEqual((rc, rec["status"]), (2, "UNREACHABLE"), name)
-            self.assertIn("start the app: npx nx serve demo --port 9", rec["fix"], name)
+    def test_malformed_url_is_bad_config(self):
+        # R2-F23's case: a malformed origin is a BAD_CONFIG stop, never a crash
+        for url in ("http://localhost:bad/", "localhost:4200"):
+            rc, rec = call("--url", url)
+            self.assertEqual((rc, rec["status"]), (2, "BAD_CONFIG"), url)
 
-    def test_remote_unreachable_gives_no_serve_command(self):
-        rc, rec = self.run_pf("--target", "remote")
-        self.assertEqual((rc, rec["status"]), (2, "UNREACHABLE"))
-        self.assertNotIn("start the app", rec["fix"])
-
-    def test_unreadable_profiles_is_a_note_not_a_stop(self):
-        (self.proj / ".test-browser" / "project.toml").write_text(
-            'id = "demo"\n[profiles]\nsource = "/app"\nfield = "profiles"\n')  # /app → 302 → html
-        try:
-            rc, rec = self.run_pf("--target", "dev1", "--profiles", "x")
-        finally:
-            (self.proj / ".test-browser" / "project.toml").write_text(
-                'id = "demo"\n[profiles]\nsource = "/rest/environment"\nfield = "profiles"\n'
-                '[local]\nserve = "npx nx serve demo --port {port}"\nneeds = "a backend on :8080"\n')
-        self.assertEqual(rc, 0, rec)
-        self.assertIsNone(rec["profiles_live"])
-        self.assertTrue(any("logged-in session" in n for n in rec["notes"]))
+    def test_list_prints_no_values(self):
+        rc, out = call("--list", as_json=False)
+        self.assertEqual(rc, 0)
+        self.assertIn(f"localhost:{self.app.port}  admin", out)
+        self.assertIn("localhost  viewer", out)
+        self.assertNotIn(DUMMY_PASSWORD, out)
+        self.assertNotIn("agent", out)
+        rc, rec = call("--list")
+        self.assertEqual(rec["accounts"][0], {"host": f"localhost:{self.app.port}", "actor": "admin"})
 
 
 if __name__ == "__main__":

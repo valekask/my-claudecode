@@ -45,7 +45,7 @@ orchestrator decides from file freshness, so a stray edit here re-triggers revie
    - **Browser check** — only when the finding is about what the user sees or does, and only when the
      app is already served (the caller owns the serve; never start one). Drive it with `drive-browser`
      (its preflight and `login.py`, on the server + actor the smoke result or the caller names, using
-     the project's `.test-browser/` config); never read credentials. Save screenshots and console lines to
+     the project's `.test-browser/` docs); never read credentials. Save screenshots and console lines to
      `.claude/temp/<task>-<slug>/assets/evidence/`. Not served → `could not check: app not served`.
    - Neither possible → `could not check` with the reason.
 3. **Collect context:** the ACs it touches (by id), and any ADR guard on the code involved

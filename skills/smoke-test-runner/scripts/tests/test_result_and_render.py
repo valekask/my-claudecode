@@ -65,7 +65,7 @@ class ResultTest(unittest.TestCase):
     def filled(self, level="fail"):
         path, doc = result.init(self.sc, self.out, origin="https://dev1.example.test", evidence=level)
         doc["auth"] = {"admin": "LOGGED_IN", "user": "REUSED"}
-        doc["environment"]["profiles"] = ["a", "b"]
+        doc["environment"]["profiles"] = {"dev1": ["a", "b"]}
         s1, s2, s3 = doc["scenarios"]
         s1.update(status="pass", actual="The button is shown.", url="https://dev1.example.test/users")
         del s1["failure"], s1["reason"]
@@ -91,10 +91,10 @@ class ResultTest(unittest.TestCase):
         self.assertEqual(doc["scenarios_file"], "../FNA-1-x-smoke-scenarios.json")
         self.assertEqual(doc["target"]["name"], "dev1")
         self.assertEqual(doc["declined_ac"], SCENARIOS["declined_ac"])
-        self.assertEqual(doc["environment"]["profiles_expected"], ["a", "b"])
+        self.assertEqual(doc["environment"], {"profiles": {}, "identity": {}})
         self.assertTrue(all(s["status"] == "blocked" and s["reason"] == "not run" for s in doc["scenarios"]))
         errs, warns = result.validate(doc, path.parent, True, SCENARIOS)
-        self.assertEqual(errs, [])
+        self.assertEqual(errs, ["$.finished: not set (run finalize)"])  # R2-F15
         self.assertTrue(any("not run" in w for w in warns))
 
     def test_finalize_rolls_up_and_validates(self):
@@ -140,8 +140,8 @@ class ResultTest(unittest.TestCase):
         doc["scenarios"][0]["url"] = "https://dev1.example.test/#access_token=xyz"
         errs, _ = result.validate(doc, path.parent, True, SCENARIOS)
         joined = "\n".join(errs)
-        self.assertIn("failure.url: carries a secret-like query value", joined)
-        self.assertIn("(S1).url: carries a secret-like query value", joined)
+        self.assertIn("failure.url: carries a secret-like value", joined)
+        self.assertIn("(S1).url: carries a secret-like value", joined)
         self.assertIn("console: max 5 entries", joined)
         self.assertIn("console[0]: must be a string of max 300 chars", joined)
         self.assertIn("no headers or bodies", joined)
@@ -327,17 +327,22 @@ class ResultTest(unittest.TestCase):
         quiet(result.finalize, path, True)
         doc = json.loads(path.read_text())
         doc["auth"]["admin"] = "REFUSED"
-        doc["environment"]["profiles"] = ["a"]
+        doc["environment"]["profiles"] = {"dev1": ["a"]}
         errs, _ = result.validate(doc, path.parent, True, SCENARIOS)
         joined = "\n".join(errs)
         self.assertIn("$.auth.admin: REFUSED is a stop", joined)
-        self.assertIn("expected ['b'] not live", joined)
-        doc["environment"]["profiles"] = None
+        self.assertIn("environment.profiles.dev1: expected ['b'] not live", joined)
+        doc["environment"]["profiles"] = {"dev3": ["a", "b"]}  # another target's profiles do not count
         errs, _ = result.validate(doc, path.parent, True, SCENARIOS)
-        self.assertTrue(any("environment.profiles: not recorded" in e for e in errs), errs)
-        doc["auth"]["admin"] = "NOT_USED"
-        doc["environment"]["profiles"] = ["b", "a", "c"]  # extra live profiles are fine
+        self.assertTrue(any("environment.profiles.dev1: not recorded" in e for e in errs), errs)
+        doc["environment"]["profiles"] = {"dev1": ["b", "a", "c"]}  # extra live profiles are fine
+        doc["auth"]["admin"] = "LOGGED_IN"
         self.assertEqual(result.validate(doc, path.parent, True, SCENARIOS)[0], [])
+        # R2-F9: a scenario that ran needs a successful login of its actor
+        for bad in ("NOT_USED", None):
+            doc["auth"] = {"user": "REUSED"} if bad is None else {"admin": bad, "user": "REUSED"}
+            errs, _ = result.validate(doc, path.parent, True, SCENARIOS)
+            self.assertTrue(any("(S1): ran as 'admin', but $.auth.admin" in e for e in errs), errs)
 
     def test_failure_carries_no_query_string_headers_or_secrets(self):
         # F16
@@ -347,13 +352,17 @@ class ResultTest(unittest.TestCase):
         f = doc["scenarios"][1]["failure"]
         f["url"] = "https://dev1.example.test/workspaces?tab=2"
         f["console"] = ["GET https://dev1.example.test/cb?code=abc 400", "auth: Bearer abcdefghijklmnop",
-                        "token eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0"]
+                        "token eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0", "GET /users?email=example 400",
+                        "refresh failed token=dummyvalue"]  # R2-F18
         f["headers"] = {"Cookie": "s"}
         errs, _ = result.validate(doc, path.parent, True, SCENARIOS)
         joined = "\n".join(errs)
         self.assertIn("failure.url: no query string in a failure", joined)
-        for i in range(3):
-            self.assertIn(f"failure.console[{i}]: carries a secret-like value", joined)
+        for i in range(5):
+            self.assertIn(f"failure.console[{i}]: carries a query string or a secret-like value", joined)
+        f["url"] = "https://dev1.example.test/#/search?q=personal"  # a hash route's query
+        self.assertTrue(any("failure.url: no query string" in e for e in result.validate(
+            doc, path.parent, True, SCENARIOS)[0]))
         self.assertIn("(no headers or bodies): ['headers']", joined)
         f.update(url="https://dev1.example.test/#/ws/x", console=["ERROR 401 /rest/user/current (x60)"])
         del f["headers"]
@@ -381,7 +390,7 @@ class ResultTest(unittest.TestCase):
     def test_same_actor_name_on_two_servers_keeps_two_identities(self):
         # F13: S2 runs on dev3 with its own target; its identity is dev3.user, not dev1's user
         sc = json.loads(self.sc.read_text())
-        sc["scenarios"][1].update(target="dev3", permissions={"PERM_X": True})
+        sc["scenarios"][1].update(target="dev3", permissions={"PERM_X": True}, profiles=["k"])
         sc["scenarios"][0]["permissions"] = {"PERM_X": True}
         self.sc.write_text(json.dumps(sc))
         path, doc = result.init(self.sc, self.out)
@@ -391,7 +400,7 @@ class ResultTest(unittest.TestCase):
         self.assertEqual(result.actor_key({**doc["scenarios"][1], "target": "dev1"}, "dev1"), "user")
         doc["environment"]["identity"] = {"admin": {"permissions": ["PERM_X"]}, "user": {"permissions": []},
                                           "dev3.user": {"permissions": ["PERM_X"]}}
-        doc["environment"]["profiles"] = ["a", "b"]
+        doc["environment"]["profiles"] = {"dev1": ["a", "b"], "dev3": ["k"]}  # R2-F11: per target
         doc["auth"] = {"admin": "LOGGED_IN", "dev3.user": "LOGGED_IN"}
         for row, actual in ((doc["scenarios"][0], "The button is shown."), (doc["scenarios"][1], "A sign-in page.")):
             row.update(status="pass", actual=actual)
@@ -431,6 +440,93 @@ class ResultTest(unittest.TestCase):
         html = (self.dir / "r.html").read_text()
         self.assertIn("Preflight stopped: NO_CREDS", html)
         self.assertNotIn("gone.png", html)
+
+    def test_finalize_scrubs_secrets_before_it_writes(self):
+        # R2-F19: a rejected secret must not go back to disk; the renderer never shows it either
+        path = self.filled()
+        doc = json.loads(path.read_text())
+        f = doc["scenarios"][1]["failure"]
+        f["url"] = "https://dev1.example.test/login/callback?code=abc123&state=x#/a?b=c"
+        f["console"] = ["GET https://dev1.example.test/cb?code=abc123 400", "auth: Bearer abcdefghijklmnop"]
+        f["requests"][0]["path"] = "/rest/user/current?token=abc123"
+        doc["scenarios"][0]["url"] = "https://dev1.example.test/users?token=abc123"
+        path.write_text(json.dumps(doc))
+        rc, out = quiet(result.finalize, path, True)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("finalize removed", out)
+        text = path.read_text()
+        for secret in ("abc123", "abcdefghijklmnop", "state=x"):
+            self.assertNotIn(secret, text)
+        f = json.loads(text)["scenarios"][1]["failure"]
+        self.assertEqual(f["url"], "https://dev1.example.test/login/callback#/a")
+        f = {"url": "https://h/x?code=zz9", "console": ["Bearer qqqqqqqqqqqq"], "requests": []}
+        html = render.failure_html(f)
+        self.assertNotIn("zz9", html)
+        self.assertNotIn("qqqqqqqqqqqq", html)
+
+    def test_fingerprint_is_required(self):
+        # R2-F12
+        path = self.filled()
+        quiet(result.finalize, path, True)
+        doc = json.loads(path.read_text())
+        del doc["scenarios_sha256"]
+        path.write_text(json.dumps(doc))
+        rc, out = quiet(result.report, path, True)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("scenarios_sha256: missing", out)
+
+    def test_omitted_or_malformed_covers(self):
+        # R2-F13 / R2-F16: an omitted covers is [], a non-list is an error, never a crash
+        path = self.filled()
+        quiet(result.finalize, path, True)
+        doc = json.loads(path.read_text())
+        del doc["scenarios"][0]["covers"]
+        errs, _ = result.validate(doc, path.parent, True, SCENARIOS)
+        self.assertTrue(any("(S1): covers differ" in e for e in errs), errs)
+        doc["scenarios"][0]["covers"] = 5
+        path.write_text(json.dumps(doc))
+        rc, out = quiet(result.finalize, path, True)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("covers: must be a list of strings", out)
+        self.assertEqual(json.loads(path.read_text())["verdict"], "blocked")
+
+    def test_invalid_scenario_file_is_rejected(self):
+        # R2-F14: the source must pass the builder's validator (no steps, duplicate ids)
+        path = self.filled()
+        quiet(result.finalize, path, True)
+        bad = json.loads(json.dumps(SCENARIOS))
+        bad["scenarios"][0]["steps"] = []
+        self.sc.write_text(json.dumps(bad))
+        rc, out = quiet(result.report, path, True)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not a valid scenario file", out)
+
+    def test_malformed_failure_url_is_an_error(self):
+        # R2-F17
+        path = self.filled()
+        doc = json.loads(path.read_text())
+        doc["scenarios"][1]["failure"]["url"] = "https://[bad"
+        path.write_text(json.dumps(doc))
+        rc, out = quiet(result.finalize, path, True)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("failure.url: not a valid URL", out)
+        self.assertEqual(json.loads(path.read_text())["verdict"], "blocked")
+
+    def test_render_hides_steps_of_a_changed_scenario_file(self):
+        # R2-F20
+        path = self.filled()
+        quiet(result.finalize, path, True)
+        changed = json.loads(json.dumps(SCENARIOS))
+        changed["scenarios"][1]["steps"] = ["Do something new."]
+        self.sc.write_text(json.dumps(changed))
+        rc, _ = quiet(render.main, [str(path), "--out", str(self.dir / "r.html")])
+        html = (self.dir / "r.html").read_text()
+        self.assertNotIn("Do something new.", html)
+        self.assertIn("The scenario file changed after this run.", html)
+
+    def test_evidence_links_are_url_encoded(self):
+        # R2-F24
+        self.assertEqual(render.href_for("../run#2", "assets/smoke/S1 a.png"), "../run%232/assets/smoke/S1%20a.png")
 
 
 if __name__ == "__main__":

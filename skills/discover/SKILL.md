@@ -64,9 +64,9 @@ In `--fast`, almost every fact is single-source — that's expected, not a defec
   attachment analysis in the task dir.
 - **Verification targets** — the proposal's *Verification targets* section: app URLs/routes,
   Storybook stories, environments, each with what it's for.
-- **App context** — the project's `.test-browser/` dir (`project.toml`, app-maps) and the server
-  list (`~/.config/test-browser/<id>/servers.toml`: servers, `writes`, actors), resolved by
-  `drive-browser`; credentials only through its `login.py`. The app-map may also list default test
+- **App context** — the project's `.test-browser/` dir (`README.md`, `project.md`, app-maps) and
+  the server list its `README.md` points to (hosts, writes allowed, form or manual login), read
+  through `drive-browser`; credentials only through its `login.py`. The app-map may also list default test
   targets and the Storybook command/port.
 - **Related repos** (full mode) — named in the project's `CLAUDE.md` / `CLAUDE.local.md` (e.g. a
   backend repo and its local clone path). No clone → the repo is *Not checked*; never infer the

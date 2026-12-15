@@ -11,16 +11,25 @@ and writes <base>-smoke-report.html next to the result (or --out). A dir argumen
 with the caption on top; click a screenshot for full size. Only evidence files that exist are shown
 (the evidence level decides what a run kept). --link adds a link to the header (a ticket, a PR);
 without it, `source` of the scenario file is linked when it is a URL. With --out in another dir, the
-evidence links point back to the files next to the result.
+evidence links point back to the files next to the result. The steps are shown only while the scenario
+file still has the fingerprint the run recorded (`scenarios_sha256`); failure details are shown without
+query strings or secret-like values (result.py's scrub).
 """
 
 import argparse
+import hashlib
 import html
+import importlib.util
 import json
 import os
 import re
 import sys
 from pathlib import Path
+from urllib.parse import quote
+
+_spec = importlib.util.spec_from_file_location("smoke_result", Path(__file__).resolve().with_name("result.py"))
+result = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(result)
 
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 VIDEO_EXT = {".webm", ".mp4", ".mov", ".m4v"}
@@ -88,7 +97,8 @@ def badge(status):
 
 def href_for(prefix, rel):
     """The link to an evidence file (relative to the result) from the report's dir."""
-    return rel if prefix in ("", ".") else f"{prefix}/{rel}"
+    path = rel if prefix in ("", ".") else f"{prefix}/{rel}"
+    return quote(path, safe="/")
 
 
 def actor_key(s, main_target):
@@ -187,6 +197,8 @@ def url_links(urls, top):
 def failure_html(f):
     if not isinstance(f, dict):
         return ""
+    f = json.loads(json.dumps(f))
+    result.scrub_failure(f)
     rows = []
     if f.get("step") is not None or f.get("step_text"):
         rows.append(("Step", f"{esc(f.get('step') or '?')}. {md_inline(f.get('step_text') or '')}"))
@@ -208,7 +220,7 @@ def failure_html(f):
 
 
 def identity_html(actor, rec):
-    """One actor's live identity (D37): a summary line, the permissions on demand."""
+    """One actor's observed permissions (and roles): a summary line, the permissions on demand."""
     if not isinstance(rec, dict):
         return ""
     perms = rec.get("permissions")
@@ -245,12 +257,16 @@ def render(result_path, out=None, link=None):
     result_path = Path(result_path)
     base = result_path.parent
     J = json.loads(result_path.read_text())
-    sc_doc = {}
+    sc_doc, stale = {}, False
     if J.get("scenarios_file") and (base / J["scenarios_file"]).is_file():
+        raw = (base / J["scenarios_file"]).read_bytes()
         try:
-            sc_doc = json.loads((base / J["scenarios_file"]).read_text())
+            sc_doc = json.loads(raw)
         except ValueError:
             warnings.append("scenario file is not valid JSON: %s" % J["scenarios_file"])
+        if sc_doc and hashlib.sha256(raw).hexdigest() != J.get("scenarios_sha256"):
+            warnings.append("scenario file changed after the run (steps not shown): %s" % J["scenarios_file"])
+            sc_doc, stale = {}, True
     elif J.get("scenarios_file"):
         warnings.append("scenario file not found (steps not shown): %s" % J["scenarios_file"])
     steps = {s.get("id"): s.get("steps") or [] for s in sc_doc.get("scenarios") or [] if isinstance(s, dict)}
@@ -288,9 +304,10 @@ def render(result_path, out=None, link=None):
         org = t.get("origin")
         facts.append(("Target", esc(t.get("name") or "—") + (f' — <a href="{esc(org)}">{esc(org)}</a>' if org else "")))
     env = J.get("environment") or {}
-    if env.get("profiles") or env.get("profiles_expected"):
-        facts.append(("Profiles", f"live <code>{esc(', '.join(env.get('profiles') or ['—']))}</code>, "
-                                  f"expected <code>{esc(', '.join(env.get('profiles_expected') or ['—']))}</code>"))
+    profiles = env.get("profiles") if isinstance(env.get("profiles"), dict) else {}
+    if profiles:
+        facts.append(("Profiles", "<br>".join(f"{esc(k)}: <code>{esc(', '.join(map(str, v or [])) or '—')}</code>"
+                                              for k, v in profiles.items())))
     if env.get("build"):
         facts.append(("Build", f"<code>{esc(env['build'])}</code>"))
     ident = env.get("identity") if isinstance(env.get("identity"), dict) else {}
@@ -319,6 +336,9 @@ def render(result_path, out=None, link=None):
     if pf.get("status") and pf["status"] != "OK":
         pf_html = (f'<div class="stop"><strong>Preflight stopped: {esc(pf["status"])}</strong> — '
                    f'{esc(pf.get("message") or "")}<br>Fix: {md_inline(pf.get("fix") or "—")}</div>')
+    if stale:
+        pf_html += ('<div class="stop"><strong>The scenario file changed after this run.</strong> Its steps are '
+                    'not shown; this result describes the scenarios as they were then.</div>')
 
     # ---- summary table
     rows = "".join(

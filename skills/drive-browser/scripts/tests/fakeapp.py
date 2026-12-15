@@ -5,11 +5,7 @@ Two login styles:
   idp        GET /idp-app without a session → 302 to the IdP on another host name (127.0.0.1 vs localhost),
              which posts back to /login/callback?code=… on the app host (like Keycloak)
 Logged-in pages show a "User menu" button. A wrong password re-renders the form with an error.
-Also serves /rest/environment → {"profiles": [...]}, and /open → 200 for reachability.
-Identity (D37): a logged-in page puts a bearer token in localStorage.access_token (like fna-ui).
-  /userinfo/                         bearer only (401 without) → {username, email, permissions, isAdmin}
-  /rest/settings/application/<login> bearer only → {"roles": [...]}
-  /me-cookie                         cookie session only → {"perms": "PERM_X, PERM_Y"}
+/users/new (logged in) is a new-user form (email, password, confirm): not a login form.
 """
 
 import json
@@ -20,16 +16,15 @@ from urllib.parse import parse_qs, quote, urlsplit
 FORM = """<!doctype html><html><body><h1>Sign in</h1>{err}
 <form method="post" action="{action}"><label>Username <input name="u" type="text"></label>
 <label>Password <input name="p" type="password"></label><button type="submit">Sign in</button></form></body></html>"""
-TOKEN = "tok-fake-4411"  # test-only bearer token
-APP = ("<!doctype html><html><body><script>localStorage.setItem('access_token', '" + TOKEN + "')</script>"
-       "<nav><button>User menu</button></nav><main>Workspaces</main></body></html>")
+APP = "<!doctype html><html><body><nav><button>User menu</button></nav><main>Workspaces</main></body></html>"
+NEW_USER = """<!doctype html><html><body><nav><button>User menu</button></nav><h1>New user</h1>
+<form method="post" action="/users"><input name="email" type="email"><input name="p" type="password">
+<input name="p2" type="password"><button type="submit">Create</button></form></body></html>"""
 
 
 class FakeApp:
-    def __init__(self, user="agent", password="pw-ok", profiles=("a", "b"),
-                 permissions=("PERM_B", "PERM_A"), roles=("ROLE_PLATFORM",)):
-        self.user, self.password, self.profiles = user, password, list(profiles)
-        self.permissions, self.roles = list(permissions), list(roles)
+    def __init__(self, user="agent", password="pw-ok"):
+        self.user, self.password = user, password
         self.posts = 0
         app = self
 
@@ -50,33 +45,17 @@ class FakeApp:
             def _logged_in(self):
                 return "sid=ok" in (self.headers.get("Cookie") or "")
 
-            def _bearer(self):
-                return self.headers.get("Authorization") == f"Bearer {TOKEN}"
-
             def do_GET(self):
                 u = urlsplit(self.path)
                 host = (self.headers.get("Host") or "").split(":")[0]
-                if u.path == "/userinfo/":
-                    if not self._bearer():
-                        return self._send(401, '{"error": "unauthorized"}')
-                    return self._send(200, json.dumps({"username": app.user, "email": "agent@example.test",
-                                                       "permissions": app.permissions, "isAdmin": False}))
-                if u.path == f"/rest/settings/application/{app.user}":
-                    if not self._bearer():
-                        return self._send(401, '{"error": "unauthorized"}')
-                    return self._send(200, json.dumps({"roles": app.roles}))
-                if u.path == "/me-cookie":
-                    if not self._logged_in():
-                        return self._send(401, '{"error": "unauthorized"}')
-                    return self._send(200, json.dumps({"perms": "PERM_X, PERM_Y"}))
-                if u.path == "/rest/environment":
-                    return self._send(200, json.dumps({"profiles": app.profiles}))
                 if u.path == "/open":
                     return self._send(200, "<p>ok</p>")
                 if u.path == "/app":
                     if self._logged_in():
                         return self._send(200, APP)
                     return self._send(302, headers=[("Location", "/signin.jsp")])
+                if u.path == "/users/new":
+                    return self._send(200, NEW_USER if self._logged_in() else FORM.format(err="", action="/signin"))
                 if u.path == "/signin.jsp":
                     return self._send(200, FORM.format(err="", action="/signin"))
                 if u.path == "/idp-app":

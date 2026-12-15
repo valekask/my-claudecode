@@ -1,4 +1,4 @@
-"""Shared fixtures: a throw-away project with .test-browser/ and a throw-away config home."""
+"""Shared fixtures: a throw-away project with .test-browser/ (and, when given, its credentials.toml)."""
 
 import os
 import sys
@@ -12,50 +12,34 @@ sys.path.insert(0, str(SCRIPTS))
 DUMMY_PASSWORD = "dummy-Pw-7731"  # test-only value; never a real secret
 
 
-def make_project(root, project_toml=None, servers_toml=None, credentials_toml=None, extra=None):
-    """root/proj/.test-browser/… and root/config/<id>/…; returns (project dir, config home)."""
-    root = Path(root)
-    proj = root / "proj"
+def account(host, actor, login="agent", password=DUMMY_PASSWORD):
+    return f'[[account]]\nhost = "{host}"\nactor = "{actor}"\nlogin = "{login}"\npassword = "{password}"\n'
+
+
+def make_project(root, credentials=None):
+    """root/proj/.test-browser/ (+ credentials.toml); returns the project dir."""
+    proj = Path(root) / "proj"
     tb = proj / ".test-browser"
     tb.mkdir(parents=True)
-    (tb / "app-map.md").write_text("# map\n")
-    if project_toml is not None:
-        (tb / "project.toml").write_text(textwrap.dedent(project_toml))
-    for name, text in (extra or {}).items():
-        (tb / name).write_text(textwrap.dedent(text))
-    cfg = root / "config"
-    if servers_toml is not None or credentials_toml is not None:
-        (cfg / "demo").mkdir(parents=True)
-    if servers_toml is not None:
-        (cfg / "demo" / "servers.toml").write_text(textwrap.dedent(servers_toml))
-    if credentials_toml is not None:
-        c = cfg / "demo" / "credentials.toml"
-        c.write_text(textwrap.dedent(credentials_toml))
-        os.chmod(c, 0o600)
-    return proj, cfg
+    (tb / "project.md").write_text("# project\n")
+    if credentials is not None:
+        (tb / "credentials.toml").write_text(textwrap.dedent(credentials))
+    return proj
 
 
-class EnvPatch:
-    """Set env vars for a block; restore after."""
+class Cwd:
+    """chdir for a block; restore after."""
 
-    def __init__(self, **kv):
-        self.kv, self.old = kv, {}
+    def __init__(self, path):
+        self.path, self.old = path, None
 
     def __enter__(self):
-        for k, v in self.kv.items():
-            self.old[k] = os.environ.get(k)
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = str(v)
+        self.old = os.getcwd()
+        os.chdir(self.path)
         return self
 
     def __exit__(self, *exc):
-        for k, v in self.old.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+        os.chdir(self.old)
 
 
 def tmpdir():
