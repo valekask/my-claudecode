@@ -1,7 +1,8 @@
 ---
 name: discover
 description: Establish how the application behaves TODAY in the area a proposal touches — observed in the running app and Storybook, and (full mode, the default) confirmed against code, unit tests, ADRs, git history, past task artifacts and related repos — and write the facts, each with evidence and a strength level, to `<task>-<slug>-discovery.md` so `brainstorming` decides from facts instead of assumptions. Facts only — never decisions, approaches or acceptance criteria. Read-only everywhere except a sandbox the app-map declares. Use after the proposal and before brainstorming; `--fast` limits it to the app + Storybook for simple tasks.
-effort: high
+model: opus
+effort: medium
 ---
 
 # Discover
@@ -64,8 +65,10 @@ In `--fast`, almost every fact is single-source — that's expected, not a defec
   attachment analysis in the task dir.
 - **Verification targets** — the proposal's *Verification targets* section: app URLs/routes,
   Storybook stories, environments, each with what it's for.
-- **App context** — the project's `.test-browser/` dir (base URL, app-map, credentials), resolved by
-  `drive-browser`. The app-map may also list default test targets and the Storybook command/port.
+- **App context** — the project's `.test-browser/` dir (`README.md`, `project.md`, app-maps) and
+  the server list its `README.md` points to (hosts, writes allowed, form or manual login), read
+  through `drive-browser`; credentials only through its `login.py`. The app-map may also list default test
+  targets and the Storybook command/port.
 - **Related repos** (full mode) — named in the project's `CLAUDE.md` / `CLAUDE.local.md` (e.g. a
   backend repo and its local clone path). No clone → the repo is *Not checked*; never infer the
   server's behaviour from the frontend alone.
@@ -113,8 +116,9 @@ session. It returns per check:
 (`assets/discovery/*.png`).
 
 **Storybook:** when a story fits, serve it with the command/port from the app-map (or the project's
-Storybook target), point the checker at the story URL, and stop the serve when done. Storybook needs
-no backend and no login, so it doesn't compete with an app serve.
+Storybook target), point the checker at the story URL with **Server + actor: `none (Storybook)`**,
+and stop the serve when done. Storybook needs no backend and no login, so it doesn't compete with an
+app serve, and the checker skips preflight and login for it.
 
 ### 4 — Confirm (full mode only)
 For each observed behaviour — and each check the browser couldn't reach — consult the sources that

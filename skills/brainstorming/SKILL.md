@@ -256,9 +256,9 @@ Read proposal + assets + discovery
 
 **Include an *Acceptance Criteria* section.** The list of things that must be true once the task is implemented — the spec's testable core, and the thing downstream skills read to decide what to verify.
 
-- **Numbered `AC-1`, `AC-2`, …** The ids are the traceability spine: `writing-plans` cites them when mapping unit tests, `smoke-test` cites them on browser scenarios, and both report the AC they decline.
+- **Numbered `AC-1`, `AC-2`, …** The ids are the traceability spine: `writing-plans` cites them when mapping unit tests, `smoke-test-builder` cites them on browser scenarios, and both report the AC they decline.
 - **Each AC must be observable and falsifiable.** Someone must be able to say "this is true" or "this is false" without interpretation. "A 500-row list renders within 2s" is an AC; "the app feels fast" is not — it can't be checked, so no downstream skill can act on it.
-- **State what must be true, not how it gets verified.** Do NOT label an AC as a unit test, a browser scenario, or a manual check, and do not write click-paths or selectors. Which mechanism proves an AC is a *how* decision that belongs to `writing-plans` (unit) and `smoke-test` (browser) — at spec time you don't yet know whether the logic lands in a store or a component.
+- **State what must be true, not how it gets verified.** Do NOT label an AC as a unit test, a browser scenario, or a manual check, and do not write click-paths or selectors. Which mechanism proves an AC is a *how* decision that belongs to `writing-plans` (unit) and `smoke-test-builder` (browser) — at spec time you don't yet know whether the logic lands in a store or a component.
 - **Cover the change, not the codebase.** Derive them from the goals and the scope's in-list; a task with one user-visible behaviour has one or two AC, not ten.
 - **Include the failure modes that matter** — error and empty states belong here when the spec's error-handling strategy commits to them, since they're exactly what gets skipped otherwise.
 

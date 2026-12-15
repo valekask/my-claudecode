@@ -3,3 +3,6 @@
 
 # Private experiment ideas — never shared
 TODO.md
+
+# Python bytecode from the skill scripts and their self-tests
+__pycache__/
